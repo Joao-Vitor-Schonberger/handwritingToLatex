@@ -1,0 +1,32 @@
+# Dependencies
+node_modules/
+
+# Frontend build output
+dist/
+dist-ssr/
+*.local
+
+# Rust / Tauri build artifacts
+src-tauri/target/
+*.rs.bk
+
+# Heavy ONNX model weights (downloaded on first run to %LOCALAPPDATA%/InkMD/models/)
+*.onnx
+*.onnx.data
+*.part
+
+# Local Vault sidecars & temporary files
+.inkmd/
+*.tmp
+
+# Environment & secrets
+.env
+.env.*
+
+# Logs & OS clutter
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+.DS_Store
+Thumbs.db
+desktop.ini

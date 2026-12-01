@@ -1,0 +1,170 @@
+.ink-canvas-pane {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background-color: var(--bg-canvas);
+  color: var(--ink-neutral);
+}
+
+.canvas-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+  z-index: 5;
+}
+
+.canvas-toolbar-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding-right: 6px;
+  border-right: 1px solid var(--border);
+}
+
+.canvas-toolbar-group:last-child {
+  border-right: none;
+  padding-right: 0;
+}
+
+.canvas-color-swatch {
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  border: 2px solid var(--border);
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.canvas-width-dot {
+  border-radius: 999px;
+  background-color: currentColor;
+  display: inline-block;
+}
+
+.canvas-stage {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.canvas-viewport {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  outline: none;
+  cursor: crosshair;
+}
+
+.canvas-viewport[data-tool="eraser"] {
+  cursor: cell;
+}
+
+.canvas-viewport[data-tool="lasso"] {
+  cursor: crosshair;
+}
+
+.canvas-viewport[data-panning="true"] {
+  cursor: grabbing;
+}
+
+.canvas-layer {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  pointer-events: none;
+}
+
+.canvas-layer-active {
+  z-index: 2;
+}
+
+.lasso-floating-menu {
+  position: absolute;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px;
+  border-radius: 12px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  box-shadow: 0 10px 25px rgba(15, 23, 42, 0.16);
+  max-width: calc(100% - 16px);
+}
+
+.lasso-floating-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.lasso-action-btn {
+  min-height: 44px;
+  padding: 0 14px;
+  border: 1px solid var(--border);
+  background: var(--bg-app);
+  font-weight: 600;
+}
+
+.lasso-action-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.lasso-action-danger {
+  color: #dc2626;
+}
+
+.lasso-status-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.8125rem;
+  color: var(--text-muted);
+  padding: 2px 6px;
+}
+
+.lasso-feedback-error {
+  color: var(--status-warn);
+}
+
+.canvas-spinner {
+  animation: canvas-spin 0.9s linear infinite;
+}
+
+@keyframes canvas-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.canvas-empty-state {
+  flex: 1 1 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  color: var(--text-muted);
+  text-align: center;
+}
