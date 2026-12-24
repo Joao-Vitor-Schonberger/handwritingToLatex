@@ -193,9 +193,9 @@ impl Tokenizer {
         let pad_token_id = lookup_cfg_i64(&["pad_token_id"])
             .or_else(|| lookup_tok_id(&["<pad>", "[PAD]"]))
             .unwrap_or(1);
-        let max_length = lookup_cfg_i64(&["max_length", "max_new_tokens"])
+        let max_length = lookup_cfg_i64(&["max_new_tokens", "max_length"])
             .unwrap_or(256)
-            .clamp(16, 1024) as usize;
+            .clamp(64, 512) as usize;
 
         special_ids.insert(bos_token_id);
         special_ids.insert(eos_token_id);
@@ -364,6 +364,7 @@ impl CtcDictionary {
 struct EncDecArtifacts {
     encoder_path: PathBuf,
     decoder_path: PathBuf,
+    decoder_with_past_path: Option<PathBuf>,
 }
 
 enum TextArtifacts {
@@ -374,10 +375,134 @@ enum TextArtifacts {
     },
 }
 
+struct ImagePreprocessSpec {
+    channels: Option<usize>,
+    target_w: Option<u32>,
+    target_h: Option<u32>,
+    mean: [f32; 3],
+    std: [f32; 3],
+    luma_mean: f32,
+    luma_std: f32,
+    preserve_aspect: bool,
+}
+
+impl ImagePreprocessSpec {
+    fn from_dir(dir: &Path) -> Self {
+        let mut channels: Option<usize> = None;
+        let mut target_w: Option<u32> = None;
+        let mut target_h: Option<u32> = None;
+        let mut mean = [0.5f32; 3];
+        let mut std = [0.5f32; 3];
+        let mut luma_mean = 0.0f32;
+        let mut luma_std = 1.0f32;
+        let mut preserve_aspect = false;
+        let mut has_preprocessor_cfg = false;
+
+        if let Ok(raw) = std::fs::read_to_string(dir.join("preprocessor_config.json")) {
+            if let Ok(val) = serde_json::from_str::<JsonValue>(&raw) {
+                has_preprocessor_cfg = true;
+                if let Some(size) = val.get("size") {
+                    if let Some(n) = size.as_u64() {
+                        target_w = Some(n as u32);
+                        target_h = Some(n as u32);
+                    } else if let Some(obj) = size.as_object() {
+                        if let Some(h) = obj.get("height").and_then(|v| v.as_u64()) {
+                            target_h = Some(h as u32);
+                        }
+                        if let Some(w) = obj.get("width").and_then(|v| v.as_u64()) {
+                            target_w = Some(w as u32);
+                        }
+                    }
+                }
+                if let Some(arr) = val.get("image_mean").and_then(|v| v.as_array()) {
+                    if arr.len() == 3 {
+                        for (i, v) in arr.iter().enumerate() {
+                            if let Some(f) = v.as_f64() {
+                                mean[i] = f as f32;
+                            }
+                        }
+                    } else if arr.len() == 1 {
+                        if let Some(f) = arr[0].as_f64() {
+                            luma_mean = f as f32;
+                        }
+                    }
+                }
+                if let Some(arr) = val.get("image_std").and_then(|v| v.as_array()) {
+                    if arr.len() == 3 {
+                        for (i, v) in arr.iter().enumerate() {
+                            if let Some(f) = v.as_f64() {
+                                if f.abs() > 1e-6 {
+                                    std[i] = f as f32;
+                                }
+                            }
+                        }
+                    } else if arr.len() == 1 {
+                        if let Some(f) = arr[0].as_f64() {
+                            if f.abs() > 1e-6 {
+                                luma_std = f as f32;
+                            }
+                        }
+                    }
+                }
+                if let Some(pa) = val.get("preserve_aspect").and_then(|v| v.as_bool()) {
+                    preserve_aspect = pa;
+                }
+            }
+        }
+
+        if let Ok(raw) = std::fs::read_to_string(dir.join("config.json")) {
+            if let Ok(val) = serde_json::from_str::<JsonValue>(&raw) {
+                if target_w.is_none() || target_h.is_none() {
+                    if let Some(img_sz) = val
+                        .pointer("/encoder/image_size")
+                        .and_then(|v| v.as_u64())
+                    {
+                        target_w = target_w.or(Some(img_sz as u32));
+                        target_h = target_h.or(Some(img_sz as u32));
+                    }
+                }
+                // TexTeller uses 1-channel 448x448 grayscale with aspect-preserving white pad + fixed mean/std
+                let num_ch = val
+                    .pointer("/encoder/num_channels")
+                    .and_then(|v| v.as_u64());
+                if let Some(c) = num_ch {
+                    if c == 1 || c == 3 {
+                        channels = Some(c as usize);
+                    }
+                }
+                let name = val
+                    .get("_name_or_path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if !has_preprocessor_cfg && num_ch == Some(1) {
+                    preserve_aspect = true;
+                    if name.to_ascii_lowercase().contains("texteller") {
+                        luma_mean = 0.9545467;
+                        luma_std = 0.15394445;
+                    }
+                }
+            }
+        }
+
+        Self {
+            channels,
+            target_w,
+            target_h,
+            mean,
+            std,
+            luma_mean,
+            luma_std,
+            preserve_aspect,
+        }
+    }
+}
+
 struct LoadedEncDecPipeline {
     encoder: Session,
     decoder: Session,
+    decoder_with_past: Option<Session>,
     tokenizer: Tokenizer,
+    preprocess: ImagePreprocessSpec,
 }
 
 enum LoadedTextPipeline {
@@ -433,6 +558,8 @@ pub struct OnnxOfflineEngine {
     models_dir: PathBuf,
     pool: Arc<Mutex<LazySessionPool>>,
     provider_state: Arc<AtomicU8>,
+    force_cpu_math: AtomicBool,
+    force_cpu_text: AtomicBool,
     reaper_started: AtomicBool,
 }
 
@@ -442,6 +569,8 @@ impl OnnxOfflineEngine {
             models_dir,
             pool: Arc::new(Mutex::new(LazySessionPool::new())),
             provider_state: Arc::new(AtomicU8::new(PROVIDER_UNINITIALIZED)),
+            force_cpu_math: AtomicBool::new(false),
+            force_cpu_text: AtomicBool::new(false),
             reaper_started: AtomicBool::new(false),
         }
     }
@@ -521,13 +650,22 @@ impl OnnxOfflineEngine {
         Ok(ORT_ENV.get().expect("ORT_ENV initialized"))
     }
 
-    fn create_session(&self, env: &Environment, model_path: &Path) -> Result<Session, InferenceError> {
+    fn create_session(
+        &self,
+        env: &Environment,
+        model_path: &Path,
+        force_cpu: bool,
+    ) -> Result<Session, InferenceError> {
         #[cfg(target_os = "windows")]
-        {
+        if !force_cpu {
             let dml_attempt = (|| -> Result<Session, String> {
                 let mut builder = Session::builder(env)
                     .map_err(|e| e.to_string())?
-                    .with_optimization_level(GraphOptimizationLevel::Level3)
+                    .with_optimization_level(GraphOptimizationLevel::All)
+                    .map_err(|e| e.to_string())?
+                    .with_memory_pattern(false)
+                    .map_err(|e| e.to_string())?
+                    .with_parallel_execution(false)
                     .map_err(|e| e.to_string())?
                     .with_execution_providers([ep::DirectML::default().build().error_on_failure()])
                     .map_err(|e| e.to_string())?;
@@ -535,12 +673,7 @@ impl OnnxOfflineEngine {
             })();
 
             if let Ok(session) = dml_attempt {
-                let _ = self.provider_state.compare_exchange(
-                    PROVIDER_UNINITIALIZED,
-                    PROVIDER_DIRECTML,
-                    Ordering::SeqCst,
-                    Ordering::Relaxed,
-                );
+                self.provider_state.store(PROVIDER_DIRECTML, Ordering::SeqCst);
                 return Ok(session);
             }
         }
@@ -548,7 +681,7 @@ impl OnnxOfflineEngine {
         let threads = num_cpus::get().clamp(1, 4);
         let mut cpu_builder = Session::builder(env)
             .map_err(|e| InferenceError::Ort(e.to_string()))?
-            .with_optimization_level(GraphOptimizationLevel::Level3)
+            .with_optimization_level(GraphOptimizationLevel::All)
             .map_err(|e| InferenceError::Ort(e.to_string()))?
             .with_intra_threads(threads)
             .map_err(|e| InferenceError::Ort(e.to_string()))?
@@ -562,7 +695,12 @@ impl OnnxOfflineEngine {
             ))
         })?;
 
-        self.provider_state.store(PROVIDER_CPU, Ordering::SeqCst);
+        let _ = self.provider_state.compare_exchange(
+            PROVIDER_UNINITIALIZED,
+            PROVIDER_CPU,
+            Ordering::SeqCst,
+            Ordering::Relaxed,
+        );
         Ok(cpu_session)
     }
 
@@ -580,6 +718,18 @@ impl OnnxOfflineEngine {
         .iter()
         .map(|f| dir.join(f))
         .find(|p| p.is_file());
+        let decoder_with_past_path = decoder_path.as_ref().and_then(|dec| {
+            let is_merged = dec
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("decoder_model_merged.onnx"));
+            if is_merged {
+                None
+            } else {
+                let p = dir.join("decoder_with_past_model.onnx");
+                p.is_file().then_some(p)
+            }
+        });
         let tokenizer_path = dir.join("tokenizer.json");
 
         match (encoder_path, decoder_path, tokenizer_path.is_file()) {
@@ -588,6 +738,7 @@ impl OnnxOfflineEngine {
                 EncDecArtifacts {
                     encoder_path: enc,
                     decoder_path: dec,
+                    decoder_with_past_path,
                 },
             )),
             _ => Err(InferenceError::ModelsNotInstalled {
@@ -610,6 +761,18 @@ impl OnnxOfflineEngine {
         .iter()
         .map(|f| dir.join(f))
         .find(|p| p.is_file());
+        let decoder_with_past_path = decoder_path.as_ref().and_then(|dec| {
+            let is_merged = dec
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("decoder_model_merged.onnx"));
+            if is_merged {
+                None
+            } else {
+                let p = dir.join("decoder_with_past_model.onnx");
+                p.is_file().then_some(p)
+            }
+        });
         let tokenizer_path = dir.join("tokenizer.json");
 
         if let (Some(enc), Some(dec), true) = (encoder_path, decoder_path, tokenizer_path.is_file()) {
@@ -618,6 +781,7 @@ impl OnnxOfflineEngine {
                 TextArtifacts::EncDec(EncDecArtifacts {
                     encoder_path: enc,
                     decoder_path: dec,
+                    decoder_with_past_path,
                 }),
             ));
         }
@@ -645,14 +809,22 @@ impl OnnxOfflineEngine {
         env: &Environment,
         dir: &Path,
         artifacts: &EncDecArtifacts,
+        force_cpu: bool,
     ) -> Result<LoadedEncDecPipeline, InferenceError> {
         let tokenizer = Tokenizer::from_dir(dir)?;
-        let encoder = self.create_session(env, &artifacts.encoder_path)?;
-        let decoder = self.create_session(env, &artifacts.decoder_path)?;
+        let preprocess = ImagePreprocessSpec::from_dir(dir);
+        let encoder = self.create_session(env, &artifacts.encoder_path, force_cpu)?;
+        let decoder = self.create_session(env, &artifacts.decoder_path, force_cpu)?;
+        let decoder_with_past = match &artifacts.decoder_with_past_path {
+            Some(path) => Some(self.create_session(env, path, force_cpu)?),
+            None => None,
+        };
         Ok(LoadedEncDecPipeline {
             encoder,
             decoder,
+            decoder_with_past,
             tokenizer,
+            preprocess,
         })
     }
 
@@ -667,25 +839,39 @@ impl OnnxOfflineEngine {
             .ok_or_else(|| InferenceError::Ort("Encoder ONNX sem entradas".to_string()))?;
         let enc_input_name = input_meta.name().to_string();
 
-        let (channels, target_h, target_w) = match input_meta.dtype() {
+        let (shape_c, shape_h, shape_w) = match input_meta.dtype() {
             ValueType::Tensor { shape, .. } if shape.len() == 4 => {
-                let c = if shape[1] == 1 { 1usize } else { 3usize };
+                let c = if shape[1] > 0 { Some(shape[1] as usize) } else { None };
                 let h = if shape[2] > 0 { Some(shape[2] as u32) } else { None };
                 let w = if shape[3] > 0 { Some(shape[3] as u32) } else { None };
                 (c, h, w)
             }
-            _ => (3usize, None, None),
+            _ => (None, None, None),
         };
 
+        let channels = shape_c.or(pipeline.preprocess.channels).unwrap_or(3);
+        let target_h = shape_h.or(pipeline.preprocess.target_h);
+        let target_w = shape_w.or(pipeline.preprocess.target_w);
+
+        let cropped = img.crop_to_ink(10);
         let prepared = match (target_w, target_h) {
-            (Some(w), Some(h)) => img.resize_with_white_pad(w, h),
-            _ => img.clone(),
+            (Some(w), Some(h)) => {
+                if pipeline.preprocess.preserve_aspect {
+                    cropped.resize_with_white_pad(w, h)
+                } else {
+                    cropped.resize_stretch(w, h)
+                }
+            }
+            _ => cropped,
         };
 
         let pixel_tensor: Array4<f32> = if channels == 1 {
-            prepared.to_luma_nchw_tensor()
+            prepared.to_luma_nchw_tensor_normalized(
+                pipeline.preprocess.luma_mean,
+                pipeline.preprocess.luma_std,
+            )
         } else {
-            prepared.to_rgb_nchw_tensor([0.5, 0.5, 0.5], [0.5, 0.5, 0.5])
+            prepared.to_rgb_nchw_tensor(pipeline.preprocess.mean, pipeline.preprocess.std)
         };
 
         let enc_val = TensorRef::from_array_view(pixel_tensor.view())
@@ -714,30 +900,82 @@ impl OnnxOfflineEngine {
         let mut token_ids: Vec<i64> = vec![pipeline.tokenizer.bos_token_id];
         let max_len = pipeline.tokenizer.max_length;
 
-        let decoder_input_specs: Vec<(String, Option<TensorElementType>, Vec<i64>)> = pipeline
-            .decoder
-            .inputs()
-            .iter()
-            .map(|outlet| {
-                let (ty, dims) = match outlet.dtype() {
-                    ValueType::Tensor { ty, shape, .. } => (Some(*ty), shape.to_vec()),
-                    _ => (None, Vec::new()),
-                };
-                (outlet.name().to_string(), ty, dims)
-            })
-            .collect();
+        let collect_input_specs = |session: &Session| -> Vec<(String, Option<TensorElementType>, Vec<i64>)> {
+            session
+                .inputs()
+                .iter()
+                .map(|outlet| {
+                    let (ty, dims) = match outlet.dtype() {
+                        ValueType::Tensor { ty, shape, .. } => (Some(*ty), shape.to_vec()),
+                        _ => (None, Vec::new()),
+                    };
+                    (outlet.name().to_string(), ty, dims)
+                })
+                .collect()
+        };
+        let collect_present_outputs = |session: &Session| -> Vec<String> {
+            session
+                .outputs()
+                .iter()
+                .map(|outlet| outlet.name().to_string())
+                .filter(|name| name.starts_with("present."))
+                .collect()
+        };
 
-        for _step in 0..max_len {
-            let seq_len = token_ids.len();
-            let input_ids_arr = Array2::from_shape_vec((1, seq_len), token_ids.clone())
-                .map_err(|e| InferenceError::Ort(e.to_string()))?;
-            let dec_mask = Array2::<i64>::ones((1, seq_len));
-            let use_cache_arr = Array1::from_vec(vec![false]);
+        let decoder_input_specs = collect_input_specs(&pipeline.decoder);
+        let present_output_names = collect_present_outputs(&pipeline.decoder);
+
+        let past_decoder_input_specs = pipeline
+            .decoder_with_past
+            .as_ref()
+            .map(collect_input_specs)
+            .unwrap_or_default();
+        let past_present_output_names = pipeline
+            .decoder_with_past
+            .as_ref()
+            .map(collect_present_outputs)
+            .unwrap_or_default();
+
+        let supports_merged_kv_cache = decoder_input_specs
+            .iter()
+            .any(|(name, _, _)| name.eq_ignore_ascii_case("use_cache_branch"))
+            && !present_output_names.is_empty();
+        let supports_split_kv_cache =
+            pipeline.decoder_with_past.is_some() && !present_output_names.is_empty();
+        let supports_kv_cache = supports_merged_kv_cache || supports_split_kv_cache;
+
+        let mut kv_cache: HashMap<String, ArrayD<f32>> = HashMap::new();
+
+        for step in 0..max_len {
+            let use_cache = supports_kv_cache && step > 0 && !kv_cache.is_empty();
+            let use_split_past = use_cache && supports_split_kv_cache;
+            let active_input_specs = if use_split_past {
+                &past_decoder_input_specs
+            } else {
+                &decoder_input_specs
+            };
+            let active_present_names = if use_split_past {
+                &past_present_output_names
+            } else {
+                &present_output_names
+            };
+
+            let input_ids_arr = if use_cache {
+                let last_tok = *token_ids.last().unwrap_or(&pipeline.tokenizer.bos_token_id);
+                Array2::from_shape_vec((1, 1), vec![last_tok])
+                    .map_err(|e| InferenceError::Ort(e.to_string()))?
+            } else {
+                let seq_len = token_ids.len();
+                Array2::from_shape_vec((1, seq_len), token_ids.clone())
+                    .map_err(|e| InferenceError::Ort(e.to_string()))?
+            };
+            let dec_mask = Array2::<i64>::ones((1, token_ids.len()));
+            let use_cache_arr = Array1::from_vec(vec![use_cache]);
 
             let mut inputs: Vec<(Cow<'static, str>, SessionInputValue<'_>)> =
-                Vec::with_capacity(decoder_input_specs.len());
+                Vec::with_capacity(active_input_specs.len());
 
-            for (name, ty, dims) in &decoder_input_specs {
+            for (name, ty, dims) in active_input_specs {
                 let lower = name.to_ascii_lowercase();
                 if lower.contains("encoder_hidden") {
                     let t = TensorRef::from_array_view(hidden_arr.view())
@@ -756,6 +994,14 @@ impl OnnxOfflineEngine {
                         .map_err(|e| InferenceError::Ort(e.to_string()))?;
                     inputs.push((Cow::Owned(name.clone()), t.into()));
                 } else if lower.contains("past_key_values") {
+                    if use_cache {
+                        if let Some(cached) = kv_cache.get(name) {
+                            let t = TensorRef::from_array_view(cached.view())
+                                .map_err(|e| InferenceError::Ort(e.to_string()))?;
+                            inputs.push((Cow::Owned(name.clone()), t.into()));
+                            continue;
+                        }
+                    }
                     let shape_usize: Vec<usize> = dims
                         .iter()
                         .enumerate()
@@ -782,10 +1028,19 @@ impl OnnxOfflineEngine {
                 }
             }
 
-            let dec_outputs = pipeline
-                .decoder
-                .run(inputs)
-                .map_err(|e| InferenceError::Ort(format!("Erro no decoder ONNX: {e}")))?;
+            let dec_outputs = if use_split_past {
+                pipeline
+                    .decoder_with_past
+                    .as_mut()
+                    .expect("split decoder_with_past initialized")
+                    .run(inputs)
+                    .map_err(|e| InferenceError::Ort(format!("Erro no decoder_with_past ONNX: {e}")))?
+            } else {
+                pipeline
+                    .decoder
+                    .run(inputs)
+                    .map_err(|e| InferenceError::Ort(format!("Erro no decoder ONNX: {e}")))?
+            };
 
             let logits_val = dec_outputs
                 .get("logits")
@@ -796,6 +1051,29 @@ impl OnnxOfflineEngine {
                 .map_err(|e| InferenceError::Ort(e.to_string()))?;
 
             let shape = logits.shape();
+            let recent_repeat_penalty = |token_idx: usize, raw_score: f32| -> f32 {
+                // Mild repetition guard on the last 4 generated tokens to prevent greedy loops
+                let id = token_idx as i64;
+                if id == pipeline.tokenizer.eos_token_id {
+                    return raw_score;
+                }
+                let recent_hits = token_ids
+                    .iter()
+                    .rev()
+                    .take(4)
+                    .filter(|&&prev| prev == id)
+                    .count();
+                if recent_hits >= 2 {
+                    if raw_score > 0.0 {
+                        raw_score / 1.15
+                    } else {
+                        raw_score * 1.15
+                    }
+                } else {
+                    raw_score
+                }
+            };
+
             let next_id: i64 = match shape.len() {
                 3 => {
                     let last_t = shape[1].saturating_sub(1);
@@ -803,7 +1081,7 @@ impl OnnxOfflineEngine {
                     let mut best = 0usize;
                     let mut best_v = f32::NEG_INFINITY;
                     for v in 0..vocab_sz {
-                        let score = logits[[0, last_t, v]];
+                        let score = recent_repeat_penalty(v, logits[[0, last_t, v]]);
                         if score > best_v {
                             best_v = score;
                             best = v;
@@ -816,7 +1094,7 @@ impl OnnxOfflineEngine {
                     let mut best = 0usize;
                     let mut best_v = f32::NEG_INFINITY;
                     for v in 0..vocab_sz {
-                        let score = logits[[0, v]];
+                        let score = recent_repeat_penalty(v, logits[[0, v]]);
                         if score > best_v {
                             best_v = score;
                             best = v;
@@ -835,6 +1113,24 @@ impl OnnxOfflineEngine {
             if next_id == pipeline.tokenizer.eos_token_id {
                 break;
             }
+            if token_ids.len() >= 6 && token_ids.iter().rev().take(6).all(|&id| id == next_id) {
+                break;
+            }
+
+            if supports_kv_cache {
+                for out_name in active_present_names {
+                    if let Some(present_val) = dec_outputs.get(out_name.as_str()) {
+                        if let Ok(arr) = present_val.try_extract_array::<f32>() {
+                            let seq_dim = arr.shape().get(2).copied().unwrap_or(0);
+                            if seq_dim > 0 {
+                                let past_name = out_name.replacen("present.", "past_key_values.", 1);
+                                kv_cache.insert(past_name, arr.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+
             token_ids.push(next_id);
         }
 
@@ -918,44 +1214,75 @@ impl TranscriptionEngine for OnnxOfflineEngine {
         let (dir, artifacts) = self.detect_text_artifacts()?;
         let env = self.ensure_environment()?;
 
-        let mut pool = self
-            .pool
-            .lock()
-            .map_err(|_| InferenceError::Ort("Lock do pool ONNX envenenado".to_string()))?;
+        for attempt in 0..2 {
+            let mut pool = self
+                .pool
+                .lock()
+                .map_err(|_| InferenceError::Ort("Lock do pool ONNX envenenado".to_string()))?;
 
-        if pool.text.is_none() {
-            let loaded = match &artifacts {
-                TextArtifacts::EncDec(ed) => {
-                    LoadedTextPipeline::EncDec(self.load_enc_dec_pipeline(env, &dir, ed)?)
+            if pool.text.is_none() {
+                let force_cpu = self.force_cpu_text.load(Ordering::Relaxed);
+                let loaded = match &artifacts {
+                    TextArtifacts::EncDec(ed) => {
+                        match self.load_enc_dec_pipeline(env, &dir, ed, force_cpu) {
+                            Ok(p) => LoadedTextPipeline::EncDec(p),
+                            Err(_) if pool.math.is_some() => {
+                                pool.math = None;
+                                LoadedTextPipeline::EncDec(
+                                    self.load_enc_dec_pipeline(env, &dir, ed, force_cpu)?,
+                                )
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    TextArtifacts::Ctc {
+                        model_path,
+                        dict_path,
+                    } => {
+                        let dict = CtcDictionary::from_file(dict_path)?;
+                        let session = self.create_session(env, model_path, force_cpu)?;
+                        LoadedTextPipeline::Ctc { session, dict }
+                    }
+                };
+                pool.text = Some(loaded);
+            }
+
+            pool.touch();
+            let pipeline = pool.text.as_mut().expect("text pipeline initialized");
+
+            let run_result: Result<Vec<String>, InferenceError> = (|| {
+                let mut lines = Vec::with_capacity(line_images.len());
+                for img in &line_images {
+                    let text = match pipeline {
+                        LoadedTextPipeline::EncDec(ed) => Self::run_enc_dec(ed, img)?,
+                        LoadedTextPipeline::Ctc { session, dict } => Self::run_ctc(session, dict, img)?,
+                    };
+                    if !text.is_empty() {
+                        lines.push(text);
+                    }
                 }
-                TextArtifacts::Ctc {
-                    model_path,
-                    dict_path,
-                } => {
-                    let dict = CtcDictionary::from_file(dict_path)?;
-                    let session = self.create_session(env, model_path)?;
-                    LoadedTextPipeline::Ctc { session, dict }
+                Ok(lines)
+            })();
+
+            match run_result {
+                Ok(lines) => {
+                    pool.touch();
+                    return Ok(lines.join("\n"));
                 }
-            };
-            pool.text = Some(loaded);
-        }
-
-        pool.touch();
-        let pipeline = pool.text.as_mut().expect("text pipeline initialized");
-
-        let mut lines = Vec::with_capacity(line_images.len());
-        for img in &line_images {
-            let text = match pipeline {
-                LoadedTextPipeline::EncDec(ed) => Self::run_enc_dec(ed, img)?,
-                LoadedTextPipeline::Ctc { session, dict } => Self::run_ctc(session, dict, img)?,
-            };
-            if !text.is_empty() {
-                lines.push(text);
+                Err(err) if attempt == 0 && !self.force_cpu_text.load(Ordering::Relaxed) => {
+                    // Transparent runtime fallback to CPU for text_ocr only, preserving DirectML for math_ocr.
+                    pool.text = None;
+                    self.force_cpu_text.store(true, Ordering::SeqCst);
+                    if self.force_cpu_math.load(Ordering::Relaxed) {
+                        self.provider_state.store(PROVIDER_CPU, Ordering::SeqCst);
+                    }
+                    let _ = err;
+                }
+                Err(err) => return Err(err),
             }
         }
-        pool.touch();
 
-        Ok(lines.join("\n"))
+        Err(InferenceError::Ort("Falha ao executar transcrição de texto".to_string()))
     }
 
     fn transcribe_math(&self, strokes: &[Stroke]) -> Result<String, InferenceError> {
@@ -963,22 +1290,46 @@ impl TranscriptionEngine for OnnxOfflineEngine {
         let (dir, artifacts) = self.detect_math_artifacts()?;
         let env = self.ensure_environment()?;
 
-        let mut pool = self
-            .pool
-            .lock()
-            .map_err(|_| InferenceError::Ort("Lock do pool ONNX envenenado".to_string()))?;
+        for attempt in 0..2 {
+            let mut pool = self
+                .pool
+                .lock()
+                .map_err(|_| InferenceError::Ort("Lock do pool ONNX envenenado".to_string()))?;
 
-        if pool.math.is_none() {
-            let loaded = self.load_enc_dec_pipeline(env, &dir, &artifacts)?;
-            pool.math = Some(loaded);
+            if pool.math.is_none() {
+                let force_cpu = self.force_cpu_math.load(Ordering::Relaxed);
+                let loaded = match self.load_enc_dec_pipeline(env, &dir, &artifacts, force_cpu) {
+                    Ok(p) => p,
+                    Err(_) if pool.text.is_some() => {
+                        pool.text = None;
+                        self.load_enc_dec_pipeline(env, &dir, &artifacts, force_cpu)?
+                    }
+                    Err(e) => return Err(e),
+                };
+                pool.math = Some(loaded);
+            }
+
+            pool.touch();
+            let pipeline = pool.math.as_mut().expect("math pipeline initialized");
+            match Self::run_enc_dec(pipeline, &img) {
+                Ok(out) => {
+                    pool.touch();
+                    return Ok(out);
+                }
+                Err(err) if attempt == 0 && !self.force_cpu_math.load(Ordering::Relaxed) => {
+                    // Transparent runtime fallback to CPU for math_ocr only.
+                    pool.math = None;
+                    self.force_cpu_math.store(true, Ordering::SeqCst);
+                    if self.force_cpu_text.load(Ordering::Relaxed) {
+                        self.provider_state.store(PROVIDER_CPU, Ordering::SeqCst);
+                    }
+                    let _ = err;
+                }
+                Err(err) => return Err(err),
+            }
         }
 
-        pool.touch();
-        let pipeline = pool.math.as_mut().expect("math pipeline initialized");
-        let out = Self::run_enc_dec(pipeline, &img)?;
-        pool.touch();
-
-        Ok(out)
+        Err(InferenceError::Ort("Falha ao executar transcrição matemática".to_string()))
     }
 
     fn invalidate_sessions(&self) {
@@ -1181,5 +1532,91 @@ mod tests {
         }"#;
         let tok = Tokenizer::from_json_strs(seq_json, None, None).unwrap();
         assert_eq!(tok.decode(&[0, 3, 4, 5, 2], true), "Olá mundo");
+    }
+
+    #[test]
+    #[ignore]
+    fn live_installed_models_smoke_test() {
+        use crate::models::ModelManager;
+        use crate::types::{PenColorRole, Stroke, StrokePoint, StrokeTool};
+
+        let models = ModelManager::new();
+        let v1_dir = models.models_v1_dir();
+        let engine = OnnxOfflineEngine::new(v1_dir);
+
+        // Draw a simple "x + 1" shape
+        let make_line = |id: &str, pts: &[(f64, f64)]| Stroke {
+            id: id.to_string(),
+            tool: StrokeTool::Pen,
+            color_role: PenColorRole::Neutral,
+            base_width: 4.0,
+            points: pts
+                .iter()
+                .enumerate()
+                .map(|(i, &(x, y))| StrokePoint {
+                    x,
+                    y,
+                    pressure: 0.7,
+                    t: (i as f64) * 8.0,
+                })
+                .collect(),
+            bbox: [
+                pts.iter().map(|p| p.0).fold(f64::INFINITY, f64::min),
+                pts.iter().map(|p| p.1).fold(f64::INFINITY, f64::min),
+                pts.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max),
+                pts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max),
+            ],
+            converted: false,
+        };
+
+        let strokes = vec![
+            // 'x'
+            make_line("x1", &[(10.0, 20.0), (50.0, 70.0)]),
+            make_line("x2", &[(50.0, 20.0), (10.0, 70.0)]),
+            // '+'
+            make_line("p1", &[(80.0, 45.0), (120.0, 45.0)]),
+            make_line("p2", &[(100.0, 25.0), (100.0, 65.0)]),
+            // '1'
+            make_line("n1", &[(155.0, 20.0), (155.0, 70.0)]),
+        ];
+
+        let t0 = Instant::now();
+        let math_out = engine.transcribe_math(&strokes).expect("math_ocr inference failed");
+        println!(
+            "[LIVE MATH COLD] provider={} elapsed={}ms output={:?}",
+            engine.provider_name(),
+            t0.elapsed().as_millis(),
+            math_out
+        );
+
+        let t0w = Instant::now();
+        let math_out_warm = engine.transcribe_math(&strokes).expect("math_ocr warm failed");
+        println!(
+            "[LIVE MATH WARM] provider={} elapsed={}ms output={:?}",
+            engine.provider_name(),
+            t0w.elapsed().as_millis(),
+            math_out_warm
+        );
+
+        let t1 = Instant::now();
+        let text_out = engine.transcribe_text(&strokes).expect("text_ocr inference failed");
+        println!(
+            "[LIVE TEXT COLD] provider={} elapsed={}ms output={:?}",
+            engine.provider_name(),
+            t1.elapsed().as_millis(),
+            text_out
+        );
+
+        let t1w = Instant::now();
+        let text_out_warm = engine.transcribe_text(&strokes).expect("text_ocr warm failed");
+        println!(
+            "[LIVE TEXT WARM] provider={} elapsed={}ms output={:?}",
+            engine.provider_name(),
+            t1w.elapsed().as_millis(),
+            text_out_warm
+        );
+
+        assert!(!math_out.trim().is_empty());
+        assert!(!text_out.trim().is_empty());
     }
 }

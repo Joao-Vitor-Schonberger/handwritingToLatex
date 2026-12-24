@@ -44,20 +44,193 @@ impl RasterizedImage {
 
     /// Converts premultiplied RGBA bitmap to NCHW `[1, 1, H, W]` f32 grayscale tensor in `[0.0, 1.0]`.
     pub fn to_luma_nchw_tensor(&self) -> Array4<f32> {
+        self.to_luma_nchw_tensor_normalized(0.0, 1.0)
+    }
+
+    /// Converts premultiplied RGBA bitmap to NCHW `[1, 1, H, W]` f32 grayscale tensor normalized by `(luma - mean) / std`.
+    pub fn to_luma_nchw_tensor_normalized(&self, mean: f32, std: f32) -> Array4<f32> {
         let h = self.height as usize;
         let w = self.width as usize;
         let mut out = Array4::<f32>::zeros((1, 1, h, w));
+        let safe_std = if std.abs() < 1e-6 { 1.0 } else { std };
         for y in 0..h {
             for x in 0..w {
                 let idx = (y * w + x) * 4;
                 let r = self.rgba[idx] as f32;
                 let g = self.rgba[idx + 1] as f32;
                 let b = self.rgba[idx + 2] as f32;
-                let luma = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
-                out[[0, 0, y, x]] = luma.clamp(0.0, 1.0);
+                let luma = ((0.299 * r + 0.587 * g + 0.114 * b) / 255.0).clamp(0.0, 1.0);
+                out[[0, 0, y, x]] = (luma - mean) / safe_std;
             }
         }
         out
+    }
+
+    /// Crops excess white margins around non-white ink pixels, leaving a clean tight `margin_px` border.
+    pub fn crop_to_ink(&self, margin_px: u32) -> Self {
+        if self.width == 0
+            || self.height == 0
+            || self.rgba.len() < (self.width as usize * self.height as usize * 4)
+        {
+            return self.clone();
+        }
+
+        let mut min_x = self.width;
+        let mut min_y = self.height;
+        let mut max_x = 0u32;
+        let mut max_y = 0u32;
+        let mut found = false;
+
+        for y in 0..self.height {
+            for x in 0..self.width {
+                let idx = ((y * self.width + x) * 4) as usize;
+                if self.rgba[idx] < 245 || self.rgba[idx + 1] < 245 || self.rgba[idx + 2] < 245 {
+                    found = true;
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+
+        if !found {
+            return self.clone();
+        }
+
+        let ink_w = max_x - min_x + 1;
+        let ink_h = max_y - min_y + 1;
+        let out_w = ink_w.saturating_add(2 * margin_px).max(1);
+        let out_h = ink_h.saturating_add(2 * margin_px).max(1);
+        let mut out = vec![255u8; (out_w as usize) * (out_h as usize) * 4];
+
+        for y in 0..ink_h {
+            let src_y = min_y + y;
+            let dst_y = margin_px + y;
+            for x in 0..ink_w {
+                let src_x = min_x + x;
+                let dst_x = margin_px + x;
+                let src_idx = ((src_y * self.width + src_x) * 4) as usize;
+                let dst_idx = ((dst_y * out_w + dst_x) * 4) as usize;
+                out[dst_idx..dst_idx + 4].copy_from_slice(&self.rgba[src_idx..src_idx + 4]);
+            }
+        }
+
+        Self {
+            width: out_w,
+            height: out_h,
+            rgba: out,
+        }
+    }
+
+    /// Direct stretch resize to `(target_w, target_h)` matching Hugging Face `DeiTImageProcessor`/`TrOCRProcessor`.
+    /// Uses box-area sampling when downscaling (keeping thin strokes crisp and dark) and bilinear when upscaling.
+    pub fn resize_stretch(&self, target_w: u32, target_h: u32) -> Self {
+        let tw = target_w.max(1);
+        let th = target_h.max(1);
+        let mut out = vec![255u8; (tw as usize) * (th as usize) * 4];
+
+        if self.width == 0
+            || self.height == 0
+            || self.rgba.len() < (self.width as usize * self.height as usize * 4)
+        {
+            return Self {
+                width: tw,
+                height: th,
+                rgba: out,
+            };
+        }
+
+        let scale_x = self.width as f32 / tw as f32;
+        let scale_y = self.height as f32 / th as f32;
+        let downscaling_x = scale_x > 1.2;
+        let downscaling_y = scale_y > 1.2;
+
+        for dy in 0..th {
+            for dx in 0..tw {
+                let dst = ((dy * tw + dx) * 4) as usize;
+                if downscaling_x || downscaling_y {
+                    let sx0 = ((dx as f32) * scale_x).floor().max(0.0) as u32;
+                    let sx1 = (((dx + 1) as f32) * scale_x)
+                        .ceil()
+                        .min(self.width as f32)
+                        .max((sx0 + 1) as f32) as u32;
+                    let sy0 = ((dy as f32) * scale_y).floor().max(0.0) as u32;
+                    let sy1 = (((dy + 1) as f32) * scale_y)
+                        .ceil()
+                        .min(self.height as f32)
+                        .max((sy0 + 1) as f32) as u32;
+
+                    let mut acc = [0.0f32; 3];
+                    let mut min_luma = [255.0f32; 3];
+                    let mut count = 0.0f32;
+                    for sy in sy0..sy1.min(self.height) {
+                        for sx in sx0..sx1.min(self.width) {
+                            let p = ((sy * self.width + sx) * 4) as usize;
+                            for c in 0..3 {
+                                let v = self.rgba[p + c] as f32;
+                                acc[c] += v;
+                                if v < min_luma[c] {
+                                    min_luma[c] = v;
+                                }
+                            }
+                            count += 1.0;
+                        }
+                    }
+                    let inv = if count > 0.0 { 1.0 / count } else { 1.0 };
+                    for c in 0..3 {
+                        // Blend area average with min-ink value so thin pen strokes never fade out on downscale
+                        let avg = acc[c] * inv;
+                        let blended = 0.65 * avg + 0.35 * min_luma[c];
+                        out[dst + c] = blended.round().clamp(0.0, 255.0) as u8;
+                    }
+                    out[dst + 3] = 255;
+                } else {
+                    let sy_f = if th == 1 {
+                        0.0
+                    } else {
+                        (dy as f32 + 0.5) * scale_y - 0.5
+                    };
+                    let sy = sy_f.clamp(0.0, (self.height - 1) as f32);
+                    let y0 = sy.floor() as u32;
+                    let y1 = (y0 + 1).min(self.height - 1);
+                    let wy = sy - y0 as f32;
+
+                    let sx_f = if tw == 1 {
+                        0.0
+                    } else {
+                        (dx as f32 + 0.5) * scale_x - 0.5
+                    };
+                    let sx = sx_f.clamp(0.0, (self.width - 1) as f32);
+                    let x0 = sx.floor() as u32;
+                    let x1 = (x0 + 1).min(self.width - 1);
+                    let wx = sx - x0 as f32;
+
+                    let p00 = ((y0 * self.width + x0) * 4) as usize;
+                    let p10 = ((y0 * self.width + x1) * 4) as usize;
+                    let p01 = ((y1 * self.width + x0) * 4) as usize;
+                    let p11 = ((y1 * self.width + x1) * 4) as usize;
+
+                    for c in 0..3 {
+                        let v00 = self.rgba[p00 + c] as f32;
+                        let v10 = self.rgba[p10 + c] as f32;
+                        let v01 = self.rgba[p01 + c] as f32;
+                        let v11 = self.rgba[p11 + c] as f32;
+                        let top = v00 + (v10 - v00) * wx;
+                        let bot = v01 + (v11 - v01) * wx;
+                        let val = top + (bot - top) * wy;
+                        out[dst + c] = val.round().clamp(0.0, 255.0) as u8;
+                    }
+                    out[dst + 3] = 255;
+                }
+            }
+        }
+
+        Self {
+            width: tw,
+            height: th,
+            rgba: out,
+        }
     }
 
     /// Aspect-preserving resize with pure white (`#FFFFFF`) letterbox padding to `(target_w, target_h)`.
