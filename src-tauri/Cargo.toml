@@ -1,6 +1,6 @@
 [package]
 name = "inkmd"
-version = "1.0.0"
+version = "1.0.1"
 description = "InkMD — Caderno Manuscrito Offline para Markdown + LaTeX"
 edition = "2021"
 
