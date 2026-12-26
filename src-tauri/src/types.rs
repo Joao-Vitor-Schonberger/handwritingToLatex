@@ -215,6 +215,9 @@ pub struct AppConfig {
     pub last_vault_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_mouse_drawing: Option<bool>,
+    /// Active model bundle version ("v1" | "v2"). Defaults to "v1" when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_version: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -1,12 +1,23 @@
 [package]
 name = "inkmd"
-version = "1.0.1"
+version = "1.1.0"
 description = "InkMD — Caderno Manuscrito Offline para Markdown + LaTeX"
 edition = "2021"
+default-run = "inkmd"
 
 [lib]
 name = "inkmd_lib"
 crate-type = ["rlib"]
+
+[[bin]]
+name = "inkmd-ocr-worker"
+path = "src/bin/inkmd_ocr_worker.rs"
+
+[features]
+default = []
+# Enable once the `windows` crate (UI_Input_Inking, Foundation, Foundation_Collections)
+# is added to Cargo.toml and resolved on a Windows dev machine with network access.
+windows-ink = []
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -16,7 +27,7 @@ tauri = { version = "2", features = ["protocol-asset"] }
 tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "io-util"] }
 thiserror = "2"
 uuid = { version = "1", features = ["v4"] }
 sha2 = "0.10"
@@ -31,3 +42,4 @@ num_cpus = "1"
 
 [dev-dependencies]
 tempfile = "3"
+tokio = { version = "1", features = ["net"] }

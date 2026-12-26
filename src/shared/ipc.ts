@@ -683,3 +683,13 @@ export async function saveWorkspaceState(
     }
   }
 }
+
+export async function cancelTranscription(): Promise<void> {
+  if (isTauriRuntime()) {
+    try {
+      await invoke<void>("cancel_transcription");
+    } catch {
+      // Ignore if backend command is unavailable or no active conversion exists.
+    }
+  }
+}

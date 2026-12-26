@@ -156,6 +156,13 @@ fn atomic_write_json_file<T: serde::Serialize>(path: &Path, value: &T) -> Result
     Ok(())
 }
 
+fn backup_corrupt_json_file(path: &Path) {
+    let mut bak = path.as_os_str().to_os_string();
+    bak.push(".bak");
+    let bak_path = PathBuf::from(bak);
+    let _ = fs::copy(path, bak_path);
+}
+
 fn read_app_config_from(path: &Path) -> Result<AppConfig, String> {
     if !path.exists() {
         return Ok(AppConfig::default());
@@ -164,7 +171,13 @@ fn read_app_config_from(path: &Path) -> Result<AppConfig, String> {
         .map_err(|e| format!("Falha ao ler configuração do app: {e}"))?;
     match serde_json::from_str::<AppConfig>(&raw) {
         Ok(cfg) => Ok(cfg),
-        Err(_) => Ok(AppConfig::default()),
+        Err(err) => {
+            eprintln!(
+                "[inkmd:config] app_config.json inválido ({err}); criando backup .bak"
+            );
+            backup_corrupt_json_file(path);
+            Ok(AppConfig::default())
+        }
     }
 }
 
@@ -192,7 +205,13 @@ fn read_workspace_state_for_root(vault_root: &Path) -> Result<WorkspaceState, St
         .map_err(|e| format!("Falha ao ler estado do workspace: {e}"))?;
     match serde_json::from_str::<WorkspaceState>(&raw) {
         Ok(ws) => Ok(sanitize_workspace_state(ws)),
-        Err(_) => Ok(WorkspaceState::default()),
+        Err(err) => {
+            eprintln!(
+                "[inkmd:workspace] workspace.json inválido ({err}); criando backup .bak"
+            );
+            backup_corrupt_json_file(&ws_path);
+            Ok(WorkspaceState::default())
+        }
     }
 }
 
@@ -385,6 +404,14 @@ pub async fn transcribe_strokes(
 }
 
 #[tauri::command]
+pub async fn cancel_transcription(
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    state.inference.cancel_active_conversion();
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn load_app_config(
     state: tauri::State<'_, AppState>,
 ) -> Result<AppConfig, String> {
@@ -483,6 +510,7 @@ mod tests {
             &AppConfig {
                 last_vault_path: Some(vault_dir.to_string_lossy().to_string()),
                 allow_mouse_drawing: Some(true),
+                model_version: None,
             },
         )
         .unwrap();

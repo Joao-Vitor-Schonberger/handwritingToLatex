@@ -416,9 +416,15 @@ class MathWidget extends WidgetType {
       `Editar fórmula LaTeX: ${this.tex.slice(0, 60)}`,
     );
 
-    const { html, hasError } = renderKatexHtml(this.tex, this.displayMode);
+    const { html, hasError, error } = renderKatexHtml(this.tex, this.displayMode);
     if (hasError) {
       wrapper.classList.add("inkmd-math-error");
+      const errorMsg = error ?? "Erro de sintaxe LaTeX.";
+      wrapper.title = errorMsg;
+      wrapper.setAttribute(
+        "aria-label",
+        `Erro de sintaxe LaTeX (${errorMsg}): ${this.tex.slice(0, 60)}`,
+      );
     }
     wrapper.innerHTML = html;
 

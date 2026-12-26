@@ -1,6 +1,8 @@
 pub mod onnx_engine;
 pub mod postprocess;
 pub mod rasterizer;
+pub mod subprocess_engine;
+pub mod windows_ink;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -28,6 +30,10 @@ pub enum InferenceError {
     Ort(String),
     #[error("Erro no tokenizer/vocabulário: {0}")]
     Tokenizer(String),
+    #[error("Pacote de escrita à mão do Windows ausente ou desabilitado: {0}")]
+    LanguagePackMissing(String),
+    #[error("Conversão cancelada pelo usuário")]
+    Cancelled,
     #[error("Erro de I/O durante inferência: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -48,6 +54,7 @@ pub trait TranscriptionEngine: Send + Sync {
     fn transcribe_math(&self, strokes: &[Stroke]) -> Result<String, InferenceError>;
 
     fn invalidate_sessions(&self) {}
+    fn cancel_active(&self) {}
     fn spawn_idle_reaper(&self) {}
 }
 
@@ -93,9 +100,57 @@ impl TranscriptionEngine for MockDeterministicEngine {
     }
 }
 
+/// Routes plain text to native offline Windows Ink (Portuguese pt-BR) on Windows,
+/// and math (`MathInline` / `MathBlock`) to `OnnxOfflineEngine` (`TexTeller INT8`).
+pub struct HybridWindowsEngine {
+    text_engine: windows_ink::WindowsInkTextEngine,
+    math_engine: OnnxOfflineEngine,
+}
+
+impl HybridWindowsEngine {
+    pub fn new(models_dir: PathBuf) -> Self {
+        Self {
+            text_engine: windows_ink::WindowsInkTextEngine::new(Some("pt-BR".to_string())),
+            math_engine: OnnxOfflineEngine::new(models_dir),
+        }
+    }
+}
+
+impl TranscriptionEngine for HybridWindowsEngine {
+    fn provider_name(&self) -> &'static str {
+        self.math_engine.provider_name()
+    }
+
+    fn execution_provider(&self) -> ExecutionProviderKind {
+        self.math_engine.execution_provider()
+    }
+
+    fn transcribe_text(&self, strokes: &[Stroke]) -> Result<String, InferenceError> {
+        self.text_engine.transcribe_text(strokes)
+    }
+
+    fn transcribe_math(&self, strokes: &[Stroke]) -> Result<String, InferenceError> {
+        self.math_engine.transcribe_math(strokes)
+    }
+
+    fn invalidate_sessions(&self) {
+        self.math_engine.invalidate_sessions();
+    }
+
+    fn cancel_active(&self) {
+        self.math_engine.cancel_active();
+    }
+
+    fn spawn_idle_reaper(&self) {
+        self.math_engine.spawn_idle_reaper();
+    }
+}
+
 pub fn build_engine(models_dir: PathBuf) -> (Arc<dyn TranscriptionEngine>, bool) {
     if MockDeterministicEngine::is_enabled_from_env() {
         (Arc::new(MockDeterministicEngine), true)
+    } else if cfg!(windows) {
+        (Arc::new(HybridWindowsEngine::new(models_dir)), false)
     } else {
         (Arc::new(OnnxOfflineEngine::new(models_dir)), false)
     }
@@ -130,6 +185,10 @@ impl InferenceManager {
 
     pub fn invalidate_sessions(&self) {
         self.engine.invalidate_sessions();
+    }
+
+    pub fn cancel_active_conversion(&self) {
+        self.engine.cancel_active();
     }
 
     pub fn spawn_idle_reaper(&self) {

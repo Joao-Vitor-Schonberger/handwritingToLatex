@@ -100,6 +100,7 @@ export interface ModelDownloadProgress {
 export interface AppConfig {
   lastVaultPath?: string | null;
   allowMouseDrawing?: boolean;
+  modelVersion?: "v1" | "v2";
 }
 
 export interface WorkspaceState {

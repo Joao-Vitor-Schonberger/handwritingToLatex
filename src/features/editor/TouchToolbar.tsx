@@ -44,6 +44,18 @@ const TOOLBAR_BUTTONS: readonly ToolbarButtonDef[] = [
   { action: "redo", label: "Redo", title: "Refazer", testId: "toolbar-btn-redo", group: "edit" },
 ];
 
+const LATEX_REPAIR_BUTTONS: readonly ToolbarButtonDef[] = [
+  { action: "backslash", label: "\\", title: "Barra invertida (\\)", testId: "toolbar-btn-backslash", group: "math" },
+  { action: "lbrace", label: "{", title: "Abre chave ({)", testId: "toolbar-btn-lbrace", group: "math" },
+  { action: "rbrace", label: "}", title: "Fecha chave (})", testId: "toolbar-btn-rbrace", group: "math" },
+  { action: "lparen", label: "(", title: "Abre parêntese (()", testId: "toolbar-btn-lparen", group: "math" },
+  { action: "rparen", label: ")", title: "Fecha parêntese ())", testId: "toolbar-btn-rparen", group: "math" },
+  { action: "lbracket", label: "[", title: "Abre colchete ([)", testId: "toolbar-btn-lbracket", group: "math" },
+  { action: "rbracket", label: "]", title: "Fecha colchete (])", testId: "toolbar-btn-rbracket", group: "math" },
+  { action: "left_paren", label: "\\left(", title: "Delimitador esquerdo (\\left()", testId: "toolbar-btn-left-paren", group: "math" },
+  { action: "right_paren", label: "\\right)", title: "Delimitador direito (\\right))", testId: "toolbar-btn-right-paren", group: "math" },
+];
+
 function renderButtonIcon(action: TouchToolbarAction) {
   switch (action) {
     case "space":
@@ -123,42 +135,64 @@ export function TouchToolbar({
       </div>
 
       {!isCollapsed && (
-        <div
-          className="inkmd-touch-toolbar-buttons"
-          data-testid="touch-toolbar-buttons"
-        >
-          {TOOLBAR_BUTTONS.map((btn, index) => {
-            const prev = index > 0 ? TOOLBAR_BUTTONS[index - 1] : null;
-            const showDivider = prev && prev.group !== btn.group;
-            const disabled =
-              (btn.action === "undo" && !canUndo) ||
-              (btn.action === "redo" && !canRedo);
+        <>
+          <div
+            className="inkmd-touch-toolbar-buttons"
+            data-testid="touch-toolbar-buttons"
+          >
+            {TOOLBAR_BUTTONS.map((btn, index) => {
+              const prev = index > 0 ? TOOLBAR_BUTTONS[index - 1] : null;
+              const showDivider = prev && prev.group !== btn.group;
+              const disabled =
+                (btn.action === "undo" && !canUndo) ||
+                (btn.action === "redo" && !canRedo);
 
-            return (
-              <span
-                key={btn.action}
-                style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
-              >
-                {showDivider && (
-                  <span className="inkmd-toolbar-divider" aria-hidden="true" />
-                )}
-                <button
-                  type="button"
-                  className="touch-target inkmd-toolbar-btn"
-                  data-testid={btn.testId}
-                  title={btn.title}
-                  aria-label={btn.title}
-                  disabled={disabled}
-                  onPointerDown={preserveEditorFocus}
-                  onClick={() => onAction(btn.action)}
+              return (
+                <span
+                  key={btn.action}
+                  style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
                 >
-                  {renderButtonIcon(btn.action)}
-                  <span>{btn.label}</span>
-                </button>
-              </span>
-            );
-          })}
-        </div>
+                  {showDivider && (
+                    <span className="inkmd-toolbar-divider" aria-hidden="true" />
+                  )}
+                  <button
+                    type="button"
+                    className="touch-target inkmd-toolbar-btn"
+                    data-testid={btn.testId}
+                    title={btn.title}
+                    aria-label={btn.title}
+                    disabled={disabled}
+                    onPointerDown={preserveEditorFocus}
+                    onClick={() => onAction(btn.action)}
+                  >
+                    {renderButtonIcon(btn.action)}
+                    <span>{btn.label}</span>
+                  </button>
+                </span>
+              );
+            })}
+          </div>
+          <div
+            className="inkmd-touch-toolbar-buttons"
+            data-testid="touch-toolbar-latex-repair"
+            aria-label="Atalhos de reparo LaTeX"
+          >
+            {LATEX_REPAIR_BUTTONS.map((btn) => (
+              <button
+                key={btn.action}
+                type="button"
+                className="touch-target inkmd-toolbar-btn"
+                data-testid={btn.testId}
+                title={btn.title}
+                aria-label={btn.title}
+                onPointerDown={preserveEditorFocus}
+                onClick={() => onAction(btn.action)}
+              >
+                <span>{btn.label}</span>
+              </button>
+            ))}
+          </div>
+        </>
       )}
     </div>
   );

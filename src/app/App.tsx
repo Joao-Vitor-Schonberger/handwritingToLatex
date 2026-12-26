@@ -6,7 +6,6 @@ import {
 } from "../features/canvas";
 import {
   MarkdownLiveEditor,
-  validateLatexWithKatex,
   type MarkdownLiveEditorHandle,
 } from "../features/editor";
 import {
@@ -515,22 +514,10 @@ function InkMdShell() {
     async (request: ConversionRequest): Promise<ConversionResponse> => {
       const response = await transcribeStrokes(request);
       if (
-        request.kind === "math_inline" ||
-        request.kind === "math_block"
+        request.kind !== "math_inline" &&
+        request.kind !== "math_block" &&
+        response.warnings.length > 0
       ) {
-        const check = validateLatexWithKatex(response.rawOutput);
-        if (!check.valid) {
-          pushToast(
-            "warning",
-            "Aviso de sintaxe LaTeX detectado após OCR — revise a linha inserida no editor.",
-          );
-          requestAnimationFrame(() => {
-            editorRef.current?.focus();
-          });
-        } else if (response.warnings.length > 0) {
-          pushToast("warning", response.warnings[0]);
-        }
-      } else if (response.warnings.length > 0) {
         pushToast("warning", response.warnings[0]);
       }
       return response;
@@ -600,7 +587,16 @@ function InkMdShell() {
         const embed = await saveSvgAsset(noteRelPath, svgContent);
         const match = embed.match(/!\[\[([^\]]+)\]\]/);
         if (match?.[1]) {
-          savedSvgCacheRef.current.set(match[1], svgContent);
+          const cache = savedSvgCacheRef.current;
+          if (cache.has(match[1])) {
+            cache.delete(match[1]);
+          } else if (cache.size >= 50) {
+            const oldestKey = cache.keys().next().value;
+            if (oldestKey !== undefined) {
+              cache.delete(oldestKey);
+            }
+          }
+          cache.set(match[1], svgContent);
         }
         return embed;
       }}

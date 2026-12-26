@@ -18,8 +18,8 @@ use crate::types::{ExecutionProviderKind, Stroke};
 use super::rasterizer::{self, RasterizedImage};
 use super::{InferenceError, TranscriptionEngine};
 
-const IDLE_REAPER_TICK_SECS: u64 = 60;
-const IDLE_SESSION_TTL_SECS: u64 = 300;
+const IDLE_REAPER_TICK_SECS: u64 = 15;
+const IDLE_SESSION_TTL_SECS: u64 = 45;
 
 const PROVIDER_UNINITIALIZED: u8 = 0;
 const PROVIDER_DIRECTML: u8 = 1;
@@ -831,6 +831,7 @@ impl OnnxOfflineEngine {
     fn run_enc_dec(
         pipeline: &mut LoadedEncDecPipeline,
         img: &RasterizedImage,
+        is_math: bool,
     ) -> Result<String, InferenceError> {
         let input_meta = pipeline
             .encoder
@@ -898,7 +899,12 @@ impl OnnxOfflineEngine {
         let enc_mask = Array2::<i64>::ones((1, enc_seq_len));
 
         let mut token_ids: Vec<i64> = vec![pipeline.tokenizer.bos_token_id];
-        let max_len = pipeline.tokenizer.max_length;
+        let max_len = if is_math {
+            pipeline.tokenizer.max_length
+        } else {
+            // Single cropped text lines should never hallucinate long paragraphs
+            pipeline.tokenizer.max_length.min(48)
+        };
 
         let collect_input_specs = |session: &Session| -> Vec<(String, Option<TensorElementType>, Vec<i64>)> {
             session
@@ -942,7 +948,13 @@ impl OnnxOfflineEngine {
             && !present_output_names.is_empty();
         let supports_split_kv_cache =
             pipeline.decoder_with_past.is_some() && !present_output_names.is_empty();
-        let supports_kv_cache = supports_merged_kv_cache || supports_split_kv_cache;
+        // `decoder_model_merged.onnx` KV-cache branching corrupts outputs on several
+        // Hugging Face / optimum exports (e.g. TexTeller 3 INT8). Default to full-sequence
+        // decoding for accuracy; allow opting in via `INKMD_ENABLE_KV_CACHE=1`.
+        let enable_kv_cache = std::env::var("INKMD_ENABLE_KV_CACHE")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"));
+        let supports_kv_cache =
+            enable_kv_cache && (supports_merged_kv_cache || supports_split_kv_cache);
 
         let mut kv_cache: HashMap<String, ArrayD<f32>> = HashMap::new();
 
@@ -1021,10 +1033,17 @@ impl OnnxOfflineEngine {
                     let t = Tensor::from_array(zeros)
                         .map_err(|e| InferenceError::Ort(e.to_string()))?;
                     inputs.push((Cow::Owned(name.clone()), t.into()));
-                } else if lower.contains("input_ids") || *ty == Some(TensorElementType::Int64) {
+                } else if lower == "input_ids"
+                    || lower == "decoder_input_ids"
+                    || lower.ends_with(".input_ids")
+                {
                     let t = TensorRef::from_array_view(input_ids_arr.view())
                         .map_err(|e| InferenceError::Ort(e.to_string()))?;
                     inputs.push((Cow::Owned(name.clone()), t.into()));
+                } else if *ty == Some(TensorElementType::Int64) {
+                    return Err(InferenceError::Ort(format!(
+                        "Entrada Int64 não suportada no decoder ONNX: '{name}'"
+                    )));
                 }
             }
 
@@ -1051,29 +1070,33 @@ impl OnnxOfflineEngine {
                 .map_err(|e| InferenceError::Ort(e.to_string()))?;
 
             let shape = logits.shape();
-            let recent_repeat_penalty = |token_idx: usize, raw_score: f32| -> f32 {
-                // Mild repetition guard on the last 4 generated tokens to prevent greedy loops
+            // Apply mild repetition penalty ONLY for plain text OCR (never math/LaTeX,
+            // where repeated delimiters like `}}`, `\\`, `^{2}_{0}` are valid syntax).
+            let penalized_score = |token_idx: usize, raw_score: f32| -> f32 {
+                if is_math {
+                    return raw_score;
+                }
                 let id = token_idx as i64;
                 if id == pipeline.tokenizer.eos_token_id {
                     return raw_score;
                 }
-                let recent_hits = token_ids
+                let seen_recent = token_ids
                     .iter()
                     .rev()
-                    .take(4)
+                    .take(8)
                     .filter(|&&prev| prev == id)
                     .count();
-                if recent_hits >= 2 {
+                if seen_recent >= 1 {
+                    let factor = 1.2 + 0.1 * (seen_recent as f32).min(4.0);
                     if raw_score > 0.0 {
-                        raw_score / 1.15
+                        raw_score / factor
                     } else {
-                        raw_score * 1.15
+                        raw_score * factor
                     }
                 } else {
                     raw_score
                 }
             };
-
             let next_id: i64 = match shape.len() {
                 3 => {
                     let last_t = shape[1].saturating_sub(1);
@@ -1081,7 +1104,7 @@ impl OnnxOfflineEngine {
                     let mut best = 0usize;
                     let mut best_v = f32::NEG_INFINITY;
                     for v in 0..vocab_sz {
-                        let score = recent_repeat_penalty(v, logits[[0, last_t, v]]);
+                        let score = penalized_score(v, logits[[0, last_t, v]]);
                         if score > best_v {
                             best_v = score;
                             best = v;
@@ -1094,7 +1117,7 @@ impl OnnxOfflineEngine {
                     let mut best = 0usize;
                     let mut best_v = f32::NEG_INFINITY;
                     for v in 0..vocab_sz {
-                        let score = recent_repeat_penalty(v, logits[[0, v]]);
+                        let score = penalized_score(v, logits[[0, v]]);
                         if score > best_v {
                             best_v = score;
                             best = v;
@@ -1113,7 +1136,28 @@ impl OnnxOfflineEngine {
             if next_id == pipeline.tokenizer.eos_token_id {
                 break;
             }
-            if token_ids.len() >= 6 && token_ids.iter().rev().take(6).all(|&id| id == next_id) {
+            // Reactive suffix-cycle guard (avoids corrupting valid repeated LaTeX delimiters
+            // like `}}`, `{{`, `\\`, or `^{2}_{0}` with a proactive logit penalty).
+            token_ids.push(next_id);
+            let mut hit_cycle = false;
+            for period in 1..=12 {
+                let needed = period * 3;
+                if token_ids.len() >= needed {
+                    let start = token_ids.len() - needed;
+                    let pat = &token_ids[start..start + period];
+                    if token_ids[start + period..start + period * 2] == *pat
+                        && token_ids[start + period * 2..start + needed] == *pat
+                    {
+                        hit_cycle = true;
+                        break;
+                    }
+                }
+            }
+            if hit_cycle {
+                eprintln!(
+                    "[inkmd:onnx] repeat_guard triggered after {} tokens",
+                    token_ids.len()
+                );
                 break;
             }
 
@@ -1130,8 +1174,6 @@ impl OnnxOfflineEngine {
                     }
                 }
             }
-
-            token_ids.push(next_id);
         }
 
         Ok(pipeline.tokenizer.decode(&token_ids, true))
@@ -1221,19 +1263,16 @@ impl TranscriptionEngine for OnnxOfflineEngine {
                 .map_err(|_| InferenceError::Ort("Lock do pool ONNX envenenado".to_string()))?;
 
             if pool.text.is_none() {
+                // Single-active-pipeline policy: evict math pipeline before loading text.
+                if pool.math.is_some() {
+                    pool.math = None;
+                }
                 let force_cpu = self.force_cpu_text.load(Ordering::Relaxed);
                 let loaded = match &artifacts {
                     TextArtifacts::EncDec(ed) => {
-                        match self.load_enc_dec_pipeline(env, &dir, ed, force_cpu) {
-                            Ok(p) => LoadedTextPipeline::EncDec(p),
-                            Err(_) if pool.math.is_some() => {
-                                pool.math = None;
-                                LoadedTextPipeline::EncDec(
-                                    self.load_enc_dec_pipeline(env, &dir, ed, force_cpu)?,
-                                )
-                            }
-                            Err(e) => return Err(e),
-                        }
+                        LoadedTextPipeline::EncDec(
+                            self.load_enc_dec_pipeline(env, &dir, ed, force_cpu)?,
+                        )
                     }
                     TextArtifacts::Ctc {
                         model_path,
@@ -1254,7 +1293,7 @@ impl TranscriptionEngine for OnnxOfflineEngine {
                 let mut lines = Vec::with_capacity(line_images.len());
                 for img in &line_images {
                     let text = match pipeline {
-                        LoadedTextPipeline::EncDec(ed) => Self::run_enc_dec(ed, img)?,
+                        LoadedTextPipeline::EncDec(ed) => Self::run_enc_dec(ed, img, false)?,
                         LoadedTextPipeline::Ctc { session, dict } => Self::run_ctc(session, dict, img)?,
                     };
                     if !text.is_empty() {
@@ -1270,13 +1309,13 @@ impl TranscriptionEngine for OnnxOfflineEngine {
                     return Ok(lines.join("\n"));
                 }
                 Err(err) if attempt == 0 && !self.force_cpu_text.load(Ordering::Relaxed) => {
+                    eprintln!("[inkmd:onnx] text_ocr fallback DirectML->CPU: {err}");
                     // Transparent runtime fallback to CPU for text_ocr only, preserving DirectML for math_ocr.
                     pool.text = None;
                     self.force_cpu_text.store(true, Ordering::SeqCst);
                     if self.force_cpu_math.load(Ordering::Relaxed) {
                         self.provider_state.store(PROVIDER_CPU, Ordering::SeqCst);
                     }
-                    let _ = err;
                 }
                 Err(err) => return Err(err),
             }
@@ -1297,33 +1336,30 @@ impl TranscriptionEngine for OnnxOfflineEngine {
                 .map_err(|_| InferenceError::Ort("Lock do pool ONNX envenenado".to_string()))?;
 
             if pool.math.is_none() {
+                // Single-active-pipeline policy: evict text pipeline before loading math.
+                if pool.text.is_some() {
+                    pool.text = None;
+                }
                 let force_cpu = self.force_cpu_math.load(Ordering::Relaxed);
-                let loaded = match self.load_enc_dec_pipeline(env, &dir, &artifacts, force_cpu) {
-                    Ok(p) => p,
-                    Err(_) if pool.text.is_some() => {
-                        pool.text = None;
-                        self.load_enc_dec_pipeline(env, &dir, &artifacts, force_cpu)?
-                    }
-                    Err(e) => return Err(e),
-                };
+                let loaded = self.load_enc_dec_pipeline(env, &dir, &artifacts, force_cpu)?;
                 pool.math = Some(loaded);
             }
 
             pool.touch();
             let pipeline = pool.math.as_mut().expect("math pipeline initialized");
-            match Self::run_enc_dec(pipeline, &img) {
+            match Self::run_enc_dec(pipeline, &img, true) {
                 Ok(out) => {
                     pool.touch();
                     return Ok(out);
                 }
                 Err(err) if attempt == 0 && !self.force_cpu_math.load(Ordering::Relaxed) => {
+                    eprintln!("[inkmd:onnx] math_ocr fallback DirectML->CPU: {err}");
                     // Transparent runtime fallback to CPU for math_ocr only.
                     pool.math = None;
                     self.force_cpu_math.store(true, Ordering::SeqCst);
                     if self.force_cpu_text.load(Ordering::Relaxed) {
                         self.provider_state.store(PROVIDER_CPU, Ordering::SeqCst);
                     }
-                    let _ = err;
                 }
                 Err(err) => return Err(err),
             }

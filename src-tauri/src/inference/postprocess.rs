@@ -135,12 +135,20 @@ fn strip_outer_math_delimiters(input: &str) -> String {
                 continue;
             }
         }
+        if t.starts_with(r"\[") && !t.contains(r"\]") {
+            s = t[2..].trim().to_string();
+            continue;
+        }
         if t.starts_with(r"\(") && t.ends_with(r"\)") && t.len() >= 4 {
             let inner = t[2..t.len() - 2].trim();
             if !has_premature_close(inner, r"\(", r"\)") {
                 s = inner.to_string();
                 continue;
             }
+        }
+        if t.starts_with(r"\(") && !t.contains(r"\)") {
+            s = t[2..].trim().to_string();
+            continue;
         }
         if t.starts_with('$') && t.ends_with('$') && t.len() >= 2 && !t.starts_with("$$") {
             let inner = &t[1..t.len() - 1];
@@ -184,15 +192,13 @@ pub fn sanitize_latex(raw: &str) -> (String, Vec<String>) {
             .join(" ")
     };
 
-    let mut balanced = String::with_capacity(normalized.len());
     let mut depth: usize = 0;
     let mut backslashes: usize = 0;
-    let mut removed_orphans = false;
+    let mut orphan_count: usize = 0;
 
     for ch in normalized.chars() {
         if ch == '\\' {
             backslashes += 1;
-            balanced.push(ch);
             continue;
         }
 
@@ -201,32 +207,27 @@ pub fn sanitize_latex(raw: &str) -> (String, Vec<String>) {
 
         if !escaped && ch == '{' {
             depth += 1;
-            balanced.push(ch);
         } else if !escaped && ch == '}' {
             if depth > 0 {
                 depth -= 1;
-                balanced.push(ch);
             } else {
-                removed_orphans = true;
+                orphan_count += 1;
             }
-        } else {
-            balanced.push(ch);
         }
     }
 
-    if removed_orphans {
-        warnings.push("Chave de fechamento '}' excedente removida automaticamente.".to_string());
+    if orphan_count > 0 {
+        warnings.push(format!(
+            "Sintaxe LaTeX: {orphan_count} chave(s) de fechamento '}}' excedente(s) detectada(s)."
+        ));
     }
     if depth > 0 {
-        for _ in 0..depth {
-            balanced.push('}');
-        }
         warnings.push(format!(
-            "Auto-balanceamento: adicionada(s) {depth} chave(s) '}}' ao final da expressão."
+            "Sintaxe LaTeX: {depth} chave(s) '{{' sem fechamento detectada(s)."
         ));
     }
 
-    let final_latex = balanced.trim().to_string();
+    let final_latex = normalized.trim().to_string();
     if final_latex.is_empty() {
         warnings.push("Expressão LaTeX vazia após sanitização.".to_string());
     }
@@ -303,18 +304,18 @@ mod tests {
     }
 
     #[test]
-    fn balances_missing_and_orphan_braces_with_warnings_while_respecting_escaped_braces() {
+    fn warns_on_unmatched_braces_without_mutating_latex_and_respects_escaped_braces() {
         let missing = r"\frac{a + \{b\}}{c";
         let (clean_missing, w_missing) = sanitize_latex(missing);
-        assert_eq!(clean_missing, r"\frac{a + \{b\}}{c}");
+        assert_eq!(clean_missing, missing);
         assert_eq!(w_missing.len(), 1);
-        assert!(w_missing[0].contains("1 chave(s) '}'"));
+        assert!(w_missing[0].contains("1 chave(s) '{' sem fechamento"));
 
         let orphan = r"x^2} + y^2";
         let (clean_orphan, w_orphan) = sanitize_latex(orphan);
-        assert_eq!(clean_orphan, r"x^2 + y^2");
+        assert_eq!(clean_orphan, orphan);
         assert_eq!(w_orphan.len(), 1);
-        assert!(w_orphan[0].contains("excedente removida"));
+        assert!(w_orphan[0].contains("excedente(s)"));
 
         // Double backslash before brace is NOT escaping the brace!
         let newline_then_brace = r"\begin{cases} a \\ {b} \end{cases}";

@@ -273,6 +273,17 @@ impl ModelManager {
         self.models_root.join("v1")
     }
 
+    /// Returns the versioned model directory (`v1` or `v2`), rejecting any other value
+    /// to prevent path traversal.
+    pub fn models_dir_for(&self, version: &str) -> Result<PathBuf, ModelManagerError> {
+        match version {
+            "v1" | "v2" => Ok(self.models_root.join(version)),
+            other => Err(ModelManagerError::InvalidManifest(format!(
+                "Versão de modelo não suportada: '{other}' (esperado 'v1' ou 'v2')"
+            ))),
+        }
+    }
+
     fn resolve_override_or_env_manifest(&self) -> Option<PathBuf> {
         if let Some(ref explicit) = self.manifest_override {
             if explicit.is_file() {

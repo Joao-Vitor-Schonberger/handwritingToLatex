@@ -35,6 +35,7 @@ pub fn run() {
             commands::download_models,
             commands::import_offline_model_pack,
             commands::transcribe_strokes,
+            commands::cancel_transcription,
             commands::load_app_config,
             commands::save_app_config,
             commands::load_workspace_state,

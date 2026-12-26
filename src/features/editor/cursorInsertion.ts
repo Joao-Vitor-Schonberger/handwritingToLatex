@@ -23,6 +23,15 @@ export type TouchToolbarEditAction =
   | "frac"
   | "sqrt"
   | "equals"
+  | "backslash"
+  | "lbrace"
+  | "rbrace"
+  | "lparen"
+  | "rparen"
+  | "lbracket"
+  | "rbracket"
+  | "left_paren"
+  | "right_paren"
   | "space"
   | "enter";
 
@@ -304,6 +313,51 @@ export function computeToolbarActionEdit(
         selectionFrom: cursor,
         selectionTo: cursor,
       };
+    }
+    case "backslash": {
+      const insert = "\\";
+      const cursor = from + insert.length;
+      return { from, to, insert, selectionFrom: cursor, selectionTo: cursor };
+    }
+    case "lbrace": {
+      const insert = "{";
+      const cursor = from + insert.length;
+      return { from, to, insert, selectionFrom: cursor, selectionTo: cursor };
+    }
+    case "rbrace": {
+      const insert = "}";
+      const cursor = from + insert.length;
+      return { from, to, insert, selectionFrom: cursor, selectionTo: cursor };
+    }
+    case "lparen": {
+      const insert = "(";
+      const cursor = from + insert.length;
+      return { from, to, insert, selectionFrom: cursor, selectionTo: cursor };
+    }
+    case "rparen": {
+      const insert = ")";
+      const cursor = from + insert.length;
+      return { from, to, insert, selectionFrom: cursor, selectionTo: cursor };
+    }
+    case "lbracket": {
+      const insert = "[";
+      const cursor = from + insert.length;
+      return { from, to, insert, selectionFrom: cursor, selectionTo: cursor };
+    }
+    case "rbracket": {
+      const insert = "]";
+      const cursor = from + insert.length;
+      return { from, to, insert, selectionFrom: cursor, selectionTo: cursor };
+    }
+    case "left_paren": {
+      const insert = "\\left(";
+      const cursor = from + insert.length;
+      return { from, to, insert, selectionFrom: cursor, selectionTo: cursor };
+    }
+    case "right_paren": {
+      const insert = "\\right)";
+      const cursor = from + insert.length;
+      return { from, to, insert, selectionFrom: cursor, selectionTo: cursor };
     }
     case "space": {
       const cursor = from + 1;

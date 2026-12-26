@@ -31,6 +31,8 @@ export function validateLatexWithKatex(latex: string): LatexValidationResult {
 
 /**
  * Renders a LaTeX expression to HTML for Live Preview without throwing on malformed input.
+ * Uses a single KaTeX pass on valid expressions; only falls back to `throwOnError: false`
+ * when the strict parse throws, preserving `displayMode` and the exact parser error.
  */
 export function renderKatexHtml(
   latex: string,
@@ -39,23 +41,34 @@ export function renderKatexHtml(
   try {
     const html = katex.renderToString(latex, {
       displayMode,
-      throwOnError: false,
+      throwOnError: true,
       strict: false,
     });
-    const validation = validateLatexWithKatex(latex);
     return {
       html,
-      hasError: !validation.valid,
-      error: validation.error,
+      hasError: false,
     };
   } catch (err) {
     const message =
       err instanceof Error ? err.message : "Erro ao renderizar LaTeX.";
-    return {
-      html: `<span class="katex-error">${escapeHtml(latex)}</span>`,
-      hasError: true,
-      error: message,
-    };
+    try {
+      const html = katex.renderToString(latex, {
+        displayMode,
+        throwOnError: false,
+        strict: false,
+      });
+      return {
+        html,
+        hasError: true,
+        error: message,
+      };
+    } catch {
+      return {
+        html: `<span class="katex-error">${escapeHtml(latex)}</span>`,
+        hasError: true,
+        error: message,
+      };
+    }
   }
 }
 

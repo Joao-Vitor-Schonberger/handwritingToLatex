@@ -141,88 +141,14 @@ impl RasterizedImage {
             };
         }
 
-        let scale_x = self.width as f32 / tw as f32;
-        let scale_y = self.height as f32 / th as f32;
-        let downscaling_x = scale_x > 1.2;
-        let downscaling_y = scale_y > 1.2;
-
         for dy in 0..th {
             for dx in 0..tw {
+                let rgb = self.sample_resized_rgb(dx, dy, tw, th);
                 let dst = ((dy * tw + dx) * 4) as usize;
-                if downscaling_x || downscaling_y {
-                    let sx0 = ((dx as f32) * scale_x).floor().max(0.0) as u32;
-                    let sx1 = (((dx + 1) as f32) * scale_x)
-                        .ceil()
-                        .min(self.width as f32)
-                        .max((sx0 + 1) as f32) as u32;
-                    let sy0 = ((dy as f32) * scale_y).floor().max(0.0) as u32;
-                    let sy1 = (((dy + 1) as f32) * scale_y)
-                        .ceil()
-                        .min(self.height as f32)
-                        .max((sy0 + 1) as f32) as u32;
-
-                    let mut acc = [0.0f32; 3];
-                    let mut min_luma = [255.0f32; 3];
-                    let mut count = 0.0f32;
-                    for sy in sy0..sy1.min(self.height) {
-                        for sx in sx0..sx1.min(self.width) {
-                            let p = ((sy * self.width + sx) * 4) as usize;
-                            for c in 0..3 {
-                                let v = self.rgba[p + c] as f32;
-                                acc[c] += v;
-                                if v < min_luma[c] {
-                                    min_luma[c] = v;
-                                }
-                            }
-                            count += 1.0;
-                        }
-                    }
-                    let inv = if count > 0.0 { 1.0 / count } else { 1.0 };
-                    for c in 0..3 {
-                        // Blend area average with min-ink value so thin pen strokes never fade out on downscale
-                        let avg = acc[c] * inv;
-                        let blended = 0.65 * avg + 0.35 * min_luma[c];
-                        out[dst + c] = blended.round().clamp(0.0, 255.0) as u8;
-                    }
-                    out[dst + 3] = 255;
-                } else {
-                    let sy_f = if th == 1 {
-                        0.0
-                    } else {
-                        (dy as f32 + 0.5) * scale_y - 0.5
-                    };
-                    let sy = sy_f.clamp(0.0, (self.height - 1) as f32);
-                    let y0 = sy.floor() as u32;
-                    let y1 = (y0 + 1).min(self.height - 1);
-                    let wy = sy - y0 as f32;
-
-                    let sx_f = if tw == 1 {
-                        0.0
-                    } else {
-                        (dx as f32 + 0.5) * scale_x - 0.5
-                    };
-                    let sx = sx_f.clamp(0.0, (self.width - 1) as f32);
-                    let x0 = sx.floor() as u32;
-                    let x1 = (x0 + 1).min(self.width - 1);
-                    let wx = sx - x0 as f32;
-
-                    let p00 = ((y0 * self.width + x0) * 4) as usize;
-                    let p10 = ((y0 * self.width + x1) * 4) as usize;
-                    let p01 = ((y1 * self.width + x0) * 4) as usize;
-                    let p11 = ((y1 * self.width + x1) * 4) as usize;
-
-                    for c in 0..3 {
-                        let v00 = self.rgba[p00 + c] as f32;
-                        let v10 = self.rgba[p10 + c] as f32;
-                        let v01 = self.rgba[p01 + c] as f32;
-                        let v11 = self.rgba[p11 + c] as f32;
-                        let top = v00 + (v10 - v00) * wx;
-                        let bot = v01 + (v11 - v01) * wx;
-                        let val = top + (bot - top) * wy;
-                        out[dst + c] = val.round().clamp(0.0, 255.0) as u8;
-                    }
-                    out[dst + 3] = 255;
-                }
+                out[dst] = rgb[0];
+                out[dst + 1] = rgb[1];
+                out[dst + 2] = rgb[2];
+                out[dst + 3] = 255;
             }
         }
 
@@ -233,13 +159,108 @@ impl RasterizedImage {
         }
     }
 
+    /// Samples an RGB pixel from `self` for target size `(scaled_w, scaled_h)`.
+    /// When downscaling more than 1.2x along either axis, blends the box-area average
+    /// with `0.35 * min_luma` so thin pen strokes (`\`, `/`, `(`, `)`, `[`, `]`, `-`)
+    /// do not fade out against the white background.
+    fn sample_resized_rgb(
+        &self,
+        dx: u32,
+        dy: u32,
+        scaled_w: u32,
+        scaled_h: u32,
+    ) -> [u8; 3] {
+        let scale_x = self.width as f32 / scaled_w as f32;
+        let scale_y = self.height as f32 / scaled_h as f32;
+        let downscaling = scale_x > 1.2 || scale_y > 1.2;
+
+        if downscaling {
+            let sx0 = ((dx as f32) * scale_x).floor().max(0.0) as u32;
+            let sx1 = (((dx + 1) as f32) * scale_x)
+                .ceil()
+                .min(self.width as f32)
+                .max((sx0 + 1) as f32) as u32;
+            let sy0 = ((dy as f32) * scale_y).floor().max(0.0) as u32;
+            let sy1 = (((dy + 1) as f32) * scale_y)
+                .ceil()
+                .min(self.height as f32)
+                .max((sy0 + 1) as f32) as u32;
+
+            let mut acc = [0.0f32; 3];
+            let mut min_luma = [255.0f32; 3];
+            let mut count = 0.0f32;
+            for sy in sy0..sy1.min(self.height) {
+                for sx in sx0..sx1.min(self.width) {
+                    let p = ((sy * self.width + sx) * 4) as usize;
+                    for c in 0..3 {
+                        let v = self.rgba[p + c] as f32;
+                        acc[c] += v;
+                        if v < min_luma[c] {
+                            min_luma[c] = v;
+                        }
+                    }
+                    count += 1.0;
+                }
+            }
+            let inv = if count > 0.0 { 1.0 / count } else { 1.0 };
+            let mut rgb = [255u8; 3];
+            for c in 0..3 {
+                let avg = acc[c] * inv;
+                let blended = 0.65 * avg + 0.35 * min_luma[c];
+                rgb[c] = blended.round().clamp(0.0, 255.0) as u8;
+            }
+            return rgb;
+        }
+
+        let sy_f = if scaled_h == 1 {
+            0.0
+        } else {
+            (dy as f32 + 0.5) * scale_y - 0.5
+        };
+        let sy = sy_f.clamp(0.0, (self.height - 1) as f32);
+        let y0 = sy.floor() as u32;
+        let y1 = (y0 + 1).min(self.height - 1);
+        let wy = sy - y0 as f32;
+
+        let sx_f = if scaled_w == 1 {
+            0.0
+        } else {
+            (dx as f32 + 0.5) * scale_x - 0.5
+        };
+        let sx = sx_f.clamp(0.0, (self.width - 1) as f32);
+        let x0 = sx.floor() as u32;
+        let x1 = (x0 + 1).min(self.width - 1);
+        let wx = sx - x0 as f32;
+
+        let p00 = ((y0 * self.width + x0) * 4) as usize;
+        let p10 = ((y0 * self.width + x1) * 4) as usize;
+        let p01 = ((y1 * self.width + x0) * 4) as usize;
+        let p11 = ((y1 * self.width + x1) * 4) as usize;
+
+        let mut rgb = [255u8; 3];
+        for c in 0..3 {
+            let v00 = self.rgba[p00 + c] as f32;
+            let v10 = self.rgba[p10 + c] as f32;
+            let v01 = self.rgba[p01 + c] as f32;
+            let v11 = self.rgba[p11 + c] as f32;
+            let top = v00 + (v10 - v00) * wx;
+            let bot = v01 + (v11 - v01) * wx;
+            let val = top + (bot - top) * wy;
+            rgb[c] = val.round().clamp(0.0, 255.0) as u8;
+        }
+        rgb
+    }
+
     /// Aspect-preserving resize with pure white (`#FFFFFF`) letterbox padding to `(target_w, target_h)`.
     pub fn resize_with_white_pad(&self, target_w: u32, target_h: u32) -> Self {
         let tw = target_w.max(1);
         let th = target_h.max(1);
         let mut out = vec![255u8; (tw as usize) * (th as usize) * 4];
 
-        if self.width == 0 || self.height == 0 || self.rgba.len() < (self.width as usize * self.height as usize * 4) {
+        if self.width == 0
+            || self.height == 0
+            || self.rgba.len() < (self.width as usize * self.height as usize * 4)
+        {
             return Self {
                 width: tw,
                 height: th,
@@ -247,50 +268,24 @@ impl RasterizedImage {
             };
         }
 
-        let scale = (tw as f32 / self.width as f32).min(th as f32 / self.height as f32);
+        // Keep generous white margins around formulas so aspect-preserving ViT encoders
+        // (like TexTeller 448x448) do not see compact equations blown up edge-to-edge.
+        let inner_w = ((tw as f32) * 0.82).max(1.0);
+        let inner_h = ((th as f32) * 0.82).max(1.0);
+        let fit_scale = (inner_w / self.width as f32).min(inner_h / self.height as f32);
+        let scale = fit_scale.min(1.25);
         let scaled_w = ((self.width as f32 * scale).round() as u32).clamp(1, tw);
         let scaled_h = ((self.height as f32 * scale).round() as u32).clamp(1, th);
         let offset_x = (tw - scaled_w) / 2;
         let offset_y = (th - scaled_h) / 2;
 
         for dy in 0..scaled_h {
-            let sy_f = if scaled_h == 1 {
-                0.0
-            } else {
-                (dy as f32 + 0.5) * (self.height as f32 / scaled_h as f32) - 0.5
-            };
-            let sy = sy_f.clamp(0.0, (self.height - 1) as f32);
-            let y0 = sy.floor() as u32;
-            let y1 = (y0 + 1).min(self.height - 1);
-            let wy = sy - y0 as f32;
-
             for dx in 0..scaled_w {
-                let sx_f = if scaled_w == 1 {
-                    0.0
-                } else {
-                    (dx as f32 + 0.5) * (self.width as f32 / scaled_w as f32) - 0.5
-                };
-                let sx = sx_f.clamp(0.0, (self.width - 1) as f32);
-                let x0 = sx.floor() as u32;
-                let x1 = (x0 + 1).min(self.width - 1);
-                let wx = sx - x0 as f32;
-
-                let p00 = ((y0 * self.width + x0) * 4) as usize;
-                let p10 = ((y0 * self.width + x1) * 4) as usize;
-                let p01 = ((y1 * self.width + x0) * 4) as usize;
-                let p11 = ((y1 * self.width + x1) * 4) as usize;
-
+                let rgb = self.sample_resized_rgb(dx, dy, scaled_w, scaled_h);
                 let dst = (((offset_y + dy) * tw + (offset_x + dx)) * 4) as usize;
-                for c in 0..3 {
-                    let v00 = self.rgba[p00 + c] as f32;
-                    let v10 = self.rgba[p10 + c] as f32;
-                    let v01 = self.rgba[p01 + c] as f32;
-                    let v11 = self.rgba[p11 + c] as f32;
-                    let top = v00 + (v10 - v00) * wx;
-                    let bot = v01 + (v11 - v01) * wx;
-                    let val = top + (bot - top) * wy;
-                    out[dst + c] = val.round().clamp(0.0, 255.0) as u8;
-                }
+                out[dst] = rgb[0];
+                out[dst + 1] = rgb[1];
+                out[dst + 2] = rgb[2];
                 out[dst + 3] = 255;
             }
         }

@@ -12,6 +12,7 @@ import {
   strokesToAdaptiveSvg,
 } from "../../lib/svg-exporter";
 import {
+  cancelTranscription as cancelTranscriptionIpc,
   saveSidecar as saveSidecarIpc,
   saveSvgAsset as saveSvgAssetIpc,
   transcribeStrokes as transcribeStrokesIpc,
@@ -29,7 +30,11 @@ import type {
 } from "../../shared/types";
 import { CanvasSurface } from "./CanvasSurface";
 import { CanvasToolbar } from "./CanvasToolbar";
-import { LassoFloatingMenu } from "./LassoFloatingMenu";
+import {
+  LassoFloatingMenu,
+  type PendingInvalidLatex,
+} from "./LassoFloatingMenu";
+import { validateLatexWithKatex } from "../editor/latexValidation";
 import {
   computeSelectionBBox,
   findStrokesInLasso,
@@ -116,7 +121,14 @@ export const InkCanvasPane = forwardRef<InkCanvasHandle, InkCanvasPaneProps>(
     const [resetCameraNonce, setResetCameraNonce] = useState(0);
     const [selectedStrokeIds, setSelectedStrokeIds] = useState<string[]>([]);
     const [isConverting, setIsConverting] = useState(false);
+    const [elapsedSeconds, setElapsedSeconds] = useState(0);
     const [lassoFeedback, setLassoFeedback] = useState<string | null>(null);
+    const [pendingInvalidLatex, setPendingInvalidLatex] =
+      useState<PendingInvalidLatex | null>(null);
+    const requestIdRef = useRef(0);
+    const conversionTimerRef = useRef<ReturnType<typeof setInterval> | null>(
+      null,
+    );
     const [containerSize, setContainerSize] = useState({
       width: 800,
       height: 600,
@@ -197,6 +209,32 @@ export const InkCanvasPane = forwardRef<InkCanvasHandle, InkCanvasPaneProps>(
       [persistSidecarNow, onError],
     );
 
+    const stopConversionTimer = useCallback(() => {
+      if (conversionTimerRef.current !== null) {
+        clearInterval(conversionTimerRef.current);
+        conversionTimerRef.current = null;
+      }
+      setElapsedSeconds(0);
+    }, []);
+
+    const startConversionTimer = useCallback(() => {
+      stopConversionTimer();
+      const startedAt = Date.now();
+      conversionTimerRef.current = setInterval(() => {
+        setElapsedSeconds(Math.floor((Date.now() - startedAt) / 1000));
+      }, 500);
+    }, [stopConversionTimer]);
+
+    // Clean up conversion timer on unmount
+    useEffect(() => {
+      return () => {
+        if (conversionTimerRef.current !== null) {
+          clearInterval(conversionTimerRef.current);
+          conversionTimerRef.current = null;
+        }
+      };
+    }, []);
+
     // Sync incoming sidecar prop and flush pending saves when switching notes
     const prevPropRelPathRef = useRef<string | null>(sidecar?.noteRelPath ?? null);
     useEffect(() => {
@@ -205,9 +243,12 @@ export const InkCanvasPane = forwardRef<InkCanvasHandle, InkCanvasPaneProps>(
 
       if (prevRelPath !== nextRelPath) {
         prevPropRelPathRef.current = nextRelPath;
+        requestIdRef.current += 1;
+        stopConversionTimer();
         void flushPendingSave();
         setSelectedStrokeIds([]);
         setLassoFeedback(null);
+        setPendingInvalidLatex(null);
         setIsConverting(false);
         localSidecarRef.current = sidecar;
         setLocalSidecar(sidecar);
@@ -223,7 +264,7 @@ export const InkCanvasPane = forwardRef<InkCanvasHandle, InkCanvasPaneProps>(
         localSidecarRef.current = sidecar;
         setLocalSidecar(sidecar);
       }
-    }, [sidecar, flushPendingSave]);
+    }, [sidecar, flushPendingSave, stopConversionTimer]);
 
     // Flush pending save on unmount
     useEffect(() => {
@@ -463,15 +504,51 @@ export const InkCanvasPane = forwardRef<InkCanvasHandle, InkCanvasPaneProps>(
       }));
     }, [selectedStrokeIds, applySidecarUpdate]);
 
+    const commitConvertedSelection = useCallback(
+      (
+        formattedMarkdown: string,
+        kind: ConversionKind,
+        idsToMark: Set<string>,
+      ) => {
+        onConvertedOutput?.(formattedMarkdown, kind);
+        const latest = localSidecarRef.current;
+        if (!latest) return;
+
+        const nextHistory = pushSnapshot(
+          historyStateRef.current,
+          latest.noteRelPath,
+          {
+            strokes: latest.strokes,
+            canvasHeight: latest.canvasHeight,
+          },
+        );
+        historyStateRef.current = nextHistory;
+        setHistoryState(nextHistory);
+        applySidecarUpdate((prev) => ({
+          ...prev,
+          strokes: prev.strokes.map((s) =>
+            idsToMark.has(s.id) ? { ...s, converted: true } : s,
+          ),
+        }));
+        setPendingInvalidLatex(null);
+        setSelectedStrokeIds([]);
+      },
+      [applySidecarUpdate, onConvertedOutput],
+    );
+
     const handleConvertSelection = useCallback(
       async (kind: ConversionKind) => {
         const current = localSidecarRef.current;
-        if (!current || selectedStrokes.length === 0 || isConverting) {
+        if (!current || selectedStrokes.length === 0) {
+          return;
+        }
+        if (isConverting && kind !== "svg") {
           return;
         }
 
         const notePathAtStart = current.noteRelPath;
         const idsToMark = new Set(selectedStrokes.map((s) => s.id));
+        const reqId = ++requestIdRef.current;
 
         if (kind !== "svg") {
           const ocrStrokes = selectedStrokes.filter((s) => s.tool === "pen");
@@ -485,6 +562,8 @@ export const InkCanvasPane = forwardRef<InkCanvasHandle, InkCanvasPaneProps>(
 
           setIsConverting(true);
           setLassoFeedback(null);
+          setPendingInvalidLatex(null);
+          startConversionTimer();
           try {
             const transcribeFn = onTranscribeSelection ?? transcribeStrokesIpc;
             const response = await transcribeFn({
@@ -492,39 +571,40 @@ export const InkCanvasPane = forwardRef<InkCanvasHandle, InkCanvasPaneProps>(
               kind,
               strokes: ocrStrokes,
             });
-            if (!mountedRef.current) return;
+            if (!mountedRef.current || requestIdRef.current !== reqId) return;
             if (localSidecarRef.current?.noteRelPath !== notePathAtStart) return;
 
-            onConvertedOutput?.(response.formattedMarkdown, kind);
+            if (kind === "math_inline" || kind === "math_block") {
+              const validation = validateLatexWithKatex(response.rawOutput);
+              if (!validation.valid) {
+                setPendingInvalidLatex({
+                  kind,
+                  rawOutput: response.rawOutput,
+                  formattedMarkdown: response.formattedMarkdown,
+                  error: validation.error,
+                });
+                return;
+              }
+            }
 
-            const latest = localSidecarRef.current;
-            const nextHistory = pushSnapshot(
-              historyStateRef.current,
-              latest.noteRelPath,
-              {
-                strokes: latest.strokes,
-                canvasHeight: latest.canvasHeight,
-              },
+            commitConvertedSelection(
+              response.formattedMarkdown,
+              kind,
+              idsToMark,
             );
-            historyStateRef.current = nextHistory;
-            setHistoryState(nextHistory);
-            applySidecarUpdate((prev) => ({
-              ...prev,
-              strokes: prev.strokes.map((s) =>
-                idsToMark.has(s.id) ? { ...s, converted: true } : s,
-              ),
-            }));
-            setSelectedStrokeIds([]);
           } catch (err) {
-            if (!mountedRef.current) return;
+            if (!mountedRef.current || requestIdRef.current !== reqId) return;
             const msg =
-              err instanceof Error
-                ? err.message
-                : "Falha ao converter traços selecionados.";
+              typeof err === "string" && err.trim().length > 0
+                ? err
+                : err instanceof Error
+                  ? err.message
+                  : "Falha ao converter traços selecionados.";
             setLassoFeedback(msg);
             onError?.(msg);
           } finally {
-            if (mountedRef.current) {
+            if (mountedRef.current && requestIdRef.current === reqId) {
+              stopConversionTimer();
               setIsConverting(false);
             }
           }
@@ -533,41 +613,25 @@ export const InkCanvasPane = forwardRef<InkCanvasHandle, InkCanvasPaneProps>(
 
         setIsConverting(true);
         setLassoFeedback(null);
+        setPendingInvalidLatex(null);
+        startConversionTimer();
         try {
           const svgContent = strokesToAdaptiveSvg(selectedStrokes);
           const exportFn = onExportSvgAsset ?? saveSvgAssetIpc;
           const markdownEmbed = await exportFn(notePathAtStart, svgContent);
-          if (!mountedRef.current) return;
+          if (!mountedRef.current || requestIdRef.current !== reqId) return;
           if (localSidecarRef.current?.noteRelPath !== notePathAtStart) return;
 
-          onConvertedOutput?.(markdownEmbed, "svg");
-
-          const latest = localSidecarRef.current;
-          const nextHistory = pushSnapshot(
-            historyStateRef.current,
-            latest.noteRelPath,
-            {
-              strokes: latest.strokes,
-              canvasHeight: latest.canvasHeight,
-            },
-          );
-          historyStateRef.current = nextHistory;
-          setHistoryState(nextHistory);
-          applySidecarUpdate((prev) => ({
-            ...prev,
-            strokes: prev.strokes.map((s) =>
-              idsToMark.has(s.id) ? { ...s, converted: true } : s,
-            ),
-          }));
-          setSelectedStrokeIds([]);
+          commitConvertedSelection(markdownEmbed, "svg", idsToMark);
         } catch (err) {
-          if (!mountedRef.current) return;
+          if (!mountedRef.current || requestIdRef.current !== reqId) return;
           const msg =
             err instanceof Error ? err.message : "Falha ao exportar diagrama SVG.";
           setLassoFeedback(msg);
           onError?.(msg);
         } finally {
-          if (mountedRef.current) {
+          if (mountedRef.current && requestIdRef.current === reqId) {
+            stopConversionTimer();
             setIsConverting(false);
           }
         }
@@ -577,16 +641,48 @@ export const InkCanvasPane = forwardRef<InkCanvasHandle, InkCanvasPaneProps>(
         isConverting,
         onTranscribeSelection,
         onExportSvgAsset,
-        onConvertedOutput,
         onError,
-        applySidecarUpdate,
+        commitConvertedSelection,
+        startConversionTimer,
+        stopConversionTimer,
       ],
     );
+
+    const handleCancelConversion = useCallback(() => {
+      requestIdRef.current += 1;
+      stopConversionTimer();
+      setIsConverting(false);
+      setLassoFeedback("Conversão cancelada.");
+      void cancelTranscriptionIpc();
+    }, [stopConversionTimer]);
+
+    const handleInsertPendingAnyway = useCallback(() => {
+      if (!pendingInvalidLatex || selectedStrokes.length === 0) return;
+      const idsToMark = new Set(selectedStrokes.map((s) => s.id));
+      commitConvertedSelection(
+        pendingInvalidLatex.formattedMarkdown,
+        pendingInvalidLatex.kind,
+        idsToMark,
+      );
+    }, [pendingInvalidLatex, selectedStrokes, commitConvertedSelection]);
+
+    const handleRetryPending = useCallback(() => {
+      if (!pendingInvalidLatex) return;
+      const retryKind = pendingInvalidLatex.kind;
+      setPendingInvalidLatex(null);
+      void handleConvertSelection(retryKind);
+    }, [pendingInvalidLatex, handleConvertSelection]);
+
+    const handleFallbackSvg = useCallback(() => {
+      setPendingInvalidLatex(null);
+      void handleConvertSelection("svg");
+    }, [handleConvertSelection]);
 
     const handleInteractionStart = useCallback(() => {
       if (selectedStrokeIds.length > 0 && !isConverting) {
         setSelectedStrokeIds([]);
         setLassoFeedback(null);
+        setPendingInvalidLatex(null);
       }
     }, [selectedStrokeIds.length, isConverting]);
 
@@ -657,9 +753,15 @@ export const InkCanvasPane = forwardRef<InkCanvasHandle, InkCanvasPaneProps>(
               camera={camera}
               containerSize={containerSize}
               isConverting={isConverting}
+              elapsedSeconds={elapsedSeconds}
               feedbackMessage={lassoFeedback}
+              pendingInvalidLatex={pendingInvalidLatex}
               onConvert={handleConvertSelection}
               onDelete={handleDeleteSelection}
+              onCancel={handleCancelConversion}
+              onFallbackSvg={handleFallbackSvg}
+              onInsertAnyway={handleInsertPendingAnyway}
+              onRetry={handleRetryPending}
             />
           )}
         </div>
